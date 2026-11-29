@@ -16,16 +16,36 @@ import { stripRefLines } from "../shared/ref-lines";
  */
 export function latestOutputText(timeline: readonly AgentTimelineItem[]): string {
   let output = "";
+  let assistant = "";
+  let messageId: string | undefined;
+
+  function flushAssistant(): void {
+    output = joinText(output, stripRefLines(assistant));
+    assistant = "";
+    messageId = undefined;
+  }
+
   for (const item of timeline) {
+    if (item.type === "assistant_message") {
+      // Keep arbitrary stream splits together. A different message id or a
+      // non-assistant row supplies a boundary even without a final newline.
+      if (messageId !== undefined && item.messageId !== undefined && item.messageId !== messageId) {
+        flushAssistant();
+      }
+      assistant = joinText(assistant, item.text);
+      messageId = item.messageId ?? messageId;
+      continue;
+    }
+    flushAssistant();
     if (item.type === "user_message") {
       output = "";
-    } else if (item.type === "assistant_message") {
-      output = joinText(output, item.text);
-    } else if (item.type === "error" && item.message.trim() !== "") {
-      output = `${output.trimEnd()}\nError: ${item.message.trim()}\n`;
+    } else if (item.type === "error") {
+      const message = stripRefLines(item.message).trim();
+      if (message !== "") output = `${output.trimEnd()}\nError: ${message}\n`;
     }
   }
-  return stripRefLines(output).trim();
+  flushAssistant();
+  return output.trim();
 }
 
 /**
