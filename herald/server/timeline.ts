@@ -7,6 +7,7 @@
 import type { AgentPermissionRequest, AgentTimelineItem } from "./host-types";
 
 import type { AttentionReason } from "../shared/herald";
+import { stripRefLines } from "../shared/ref-lines";
 
 /**
  * Everything the agent said after the user's last message. Only assistant text
@@ -24,7 +25,7 @@ export function latestOutputText(timeline: readonly AgentTimelineItem[]): string
       output = `${output.trimEnd()}\nError: ${item.message.trim()}\n`;
     }
   }
-  return output.trim();
+  return stripRefLines(output).trim();
 }
 
 /**

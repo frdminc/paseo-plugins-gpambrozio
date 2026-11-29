@@ -16,6 +16,7 @@ import { settingsRpc } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 
 import { listAttention, renderSpeech, type AttentionEntry } from "../shared/herald";
+import { stripRefLines } from "../shared/ref-lines";
 import { DEFAULT_SPEECH, speechSettings, type SpeechSettings } from "../shared/settings";
 import { watchAgents } from "./agents";
 import {
@@ -159,12 +160,14 @@ export function startAnnouncer(client: PluginClientContext): Announcer {
       vibrate();
       return;
     }
+    const spoken = stripRefLines(text);
+    if (spoken.trim() === "") return;
     const rate = Number(settings.rate);
     if ((settings.engine === "say" || settings.engine === "kokoro") && canPlayAudio()) {
       const engine = settings.engine;
       const voice = engine === "kokoro" ? settings.kokoroVoice : settings.sayVoice;
       try {
-        const audio = await client.rpc(renderSpeech, { engine, text, voice, rate });
+        const audio = await client.rpc(renderSpeech, { engine, text: spoken, voice, rate });
         if (stopped) return;
         await playAudio(`data:${audio.mimeType};base64,${audio.base64}`);
         return;
@@ -176,7 +179,7 @@ export function startAnnouncer(client: PluginClientContext): Announcer {
       }
     }
     if (!canSpeak()) return;
-    await speak(text, { voice: settings.voice, rate });
+    await speak(spoken, { voice: settings.voice, rate });
   }
 
   function deliver(text: string, settings: SpeechSettings): Promise<void> {

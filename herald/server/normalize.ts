@@ -6,6 +6,8 @@
  * Kept intentionally conservative so ordinary English prose is untouched.
  */
 
+import { stripRefLines } from "../shared/ref-lines";
+
 /** Mixed-case tech names that must be matched before splitting camelCase. */
 const MIXED_CASE_TERMS: ReadonlyArray<[RegExp, string]> = [
   [/\bOAuth\b/gi, "oh-auth"],
@@ -111,7 +113,7 @@ function normalizeVersions(text: string): string {
  * local `kokoro` TTS.
  */
 export function normalizeForSpeech(text: string): string {
-  let out = text.replace(/\[\[|\]\]/g, " ");
+  let out = stripRefLines(text).replace(/\[\[|\]\]/g, " ");
   for (const [pattern, replacement] of FILE_EXTENSIONS) {
     out = out.replace(pattern, replacement);
   }
