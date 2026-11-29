@@ -253,6 +253,31 @@ describe("registerHooks", () => {
     expect(quiet.summarize).not.toHaveBeenCalled();
   });
 
+  it("strips references from failure headlines before summaries and fallback speech", async () => {
+    const { store, summarize, emit } = setup({
+      summarize: vi.fn(async () => {
+        throw new Error("provider down");
+      }),
+    });
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await emit("agent.turn.after", {
+        agent,
+        turnId: "t1",
+        outcome: { kind: "failed", error: { message: "Out of credits\r\nRef: CLAUDE-1pf" } },
+        timeline: [],
+      });
+      await settle();
+      expect(summarize.mock.calls[0]?.[0]).toMatchObject({ headline: "Out of credits" });
+      expect(store.get("a1")?.summary).toMatchObject({
+        status: "failed",
+        fallback: expect.stringMatching(/stopped with an error\. Out of credits$/),
+      });
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
   it("names failed and canceled turns", async () => {
     const { store, emit } = setup();
     await emit("agent.turn.after", {

@@ -48,6 +48,19 @@ describe("latestOutputText", () => {
     ).toBe("Changed the Ref label.\r\n\r\n\r\nI added a test.");
   });
 
+  it("strips trailing references at timeline and named message boundaries", () => {
+    expect(
+      latestOutputText([
+        { type: "assistant_message", text: "Checking.\nRef: CLAUDE-1pf" },
+        { type: "reasoning", text: "Running tests" },
+        { type: "assistant_message", messageId: "a", text: "Tests passed.\nRef: CODE" },
+        { type: "assistant_message", messageId: "a", text: "X-2a" },
+        { type: "assistant_message", messageId: "b", text: "Ready." },
+        { type: "error", message: "Ref: CLAUDE-3z" },
+      ]),
+    ).toBe("Checking.\nTests passed.\nReady.");
+  });
+
   it("separates two messages from one turn that arrive without a space", () => {
     expect(
       latestOutputText([
