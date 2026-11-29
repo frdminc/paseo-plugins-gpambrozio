@@ -3,6 +3,13 @@ import { describe, expect, it } from "vitest";
 import { normalizeForSpeech } from "./normalize";
 
 describe("normalizeForSpeech", () => {
+  it("drops standalone references before whitespace and acronyms are normalized", () => {
+    expect(
+      normalizeForSpeech("The Ref label changed.\r\n\r\nRef: CLI_BOT-1pf\r\n\r\nTests passed.\nRef: CODEX-2a"),
+    ).toBe("The Ref label changed. Tests passed.");
+    expect(normalizeForSpeech("See Ref: CLAUDE-1pf in the log.")).toBe("See Ref: CLAUDE-1pf in the log.");
+  });
+
   it("expands common developer acronyms and jargon", () => {
     expect(normalizeForSpeech("Opened a PR for the CLI API with OAuth and YAML config.")).toBe(
       "Opened a P R for the C L I A P I with oh-auth and yammel config.",

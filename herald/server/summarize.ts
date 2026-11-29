@@ -14,6 +14,7 @@
  */
 import type { PaseoApi } from "./host-types";
 import { DEFAULT_SUMMARY_PROMPT, type AttentionReason, type PromptPlaceholder } from "../shared/herald";
+import { stripRefLines } from "../shared/ref-lines";
 import { HELPER_LABELS, deleteAgent } from "./cleanup";
 import { displayName, firstWords, plainText } from "./timeline";
 
@@ -116,15 +117,16 @@ function basename(path: string): string {
 export function promptValues(request: SummaryRequest): Record<PromptPlaceholder, string> {
   const name = displayName({ workspaceTitle: request.agent.workspaceTitle, agentTitle: request.agent.title }) ?? "an agent";
   const folder = basename(request.agent.cwd);
+  const output = stripRefLines(request.output).trim();
   return {
     agent: name,
     workspace: request.agent.workspaceTitle?.trim() || folder,
     folder,
     event: describeReason(request.reason),
     headline: request.headline.trim(),
-    detail: request.detail?.trim() ?? "",
+    detail: stripRefLines(request.detail ?? "").trim(),
     request: request.lastUser === null ? "" : clip(request.lastUser.trim(), MAX_USER_CHARS),
-    output: request.output.trim() === "" ? "" : clip(request.output.trim(), MAX_OUTPUT_CHARS),
+    output: clip(output, MAX_OUTPUT_CHARS),
   };
 }
 
@@ -170,21 +172,28 @@ export function buildPrompt(request: SummaryRequest, template?: string): string 
  * worth hearing, so that is the last resort rather than a failure.
  */
 export function parseSummaryText(lastMessage: string | null): string {
-  const raw = lastMessage?.trim() ?? "";
-  if (raw === "") throw new Error("The summary agent returned nothing.");
-  const unfenced = stripFences(raw);
+  const raw = stripRefLines(lastMessage ?? "");
+  const unfenced = stripRefLines(stripFences(raw));
   const candidates = [unfenced];
   const braces = unfenced.match(/\{[\s\S]*\}/);
   if (braces !== null && braces[0] !== unfenced) candidates.push(braces[0]);
   for (const candidate of candidates) {
+    let parsed: unknown;
     try {
-      const sentence = sentenceIn(JSON.parse(candidate));
-      if (sentence !== null) return plainText(sentence);
+      parsed = JSON.parse(candidate);
     } catch {
-      // Not JSON; try the next candidate.
+      continue;
+    }
+    const sentence = sentenceIn(parsed);
+    if (sentence !== null) {
+      const text = plainText(stripRefLines(sentence));
+      if (text === "") throw new Error("The summary agent returned nothing.");
+      return text;
     }
   }
-  return firstWords(unfenced, 45);
+  const fallback = firstWords(unfenced, 45);
+  if (fallback === "") throw new Error("The summary agent returned nothing.");
+  return fallback;
 }
 
 /** Enough of a helper to put it away. Projected rather than imported: see `host-types`. */

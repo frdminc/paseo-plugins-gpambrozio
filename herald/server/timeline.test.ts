@@ -39,6 +39,15 @@ describe("latestOutputText", () => {
     ).toBe("Understood: no age cutoff, just drop closed sessions. Nothing else.");
   });
 
+  it("strips references after assembling streamed chunks and before making previews", () => {
+    expect(
+      latestOutputText([
+        { type: "assistant_message", text: "Changed the Ref label.\r\n\r\nRe" },
+        { type: "assistant_message", text: "f: CLAUDE-1pf\r\n\r\nI added a test.\r\nRef: CODEX_2-2a" },
+      ]),
+    ).toBe("Changed the Ref label.\r\n\r\n\r\nI added a test.");
+  });
+
   it("separates two messages from one turn that arrive without a space", () => {
     expect(
       latestOutputText([

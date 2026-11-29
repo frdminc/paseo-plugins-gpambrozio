@@ -32,6 +32,13 @@ describe("buildPrompt", () => {
     expect(prompt).toContain("Start with the agent's name");
   });
 
+  it("strips reference lines from output and detail before rendering or clipping", () => {
+    const output = `Ref: CLAUDE-1pf\n${"x".repeat(5990)}\nRef: CODEX-2a\nTail.`;
+    expect(
+      buildPrompt({ ...request, output, detail: "Ref: CLAUDE-1pf\r\nRef is a label." }, "{{detail}}\n{{output}}"),
+    ).toBe(`Ref is a label.\n${"x".repeat(5990)}\nTail.`);
+  });
+
   it("clips a long final message and skips empty sections", () => {
     const prompt = buildPrompt({
       ...request,
@@ -83,6 +90,16 @@ describe("renderPrompt", () => {
 describe("parseSummaryText", () => {
   it("reads the structured output and strips markdown", () => {
     expect(parseSummaryText('{"speech":"Login fix is **done**."}')).toBe("Login fix is done.");
+  });
+
+  it("strips reference lines from plain replies and decoded speech", () => {
+    expect(parseSummaryText("Ref: CLAUDE-1pf\r\n\r\nThe Ref label is ready.\r\nRef: CODEX-2a")).toBe(
+      "The Ref label is ready.",
+    );
+    const message = JSON.stringify({ speech: "Ref: CLAUDE-1pf\nThe Ref label is ready.\nRef: CODEX-2a" });
+    expect(parseSummaryText("```json\n" + message + "\n```\nRef: CLAUDE-1pf")).toBe("The Ref label is ready.");
+    expect(() => parseSummaryText("Ref: CLAUDE-1pf")).toThrow("returned nothing");
+    expect(() => parseSummaryText(JSON.stringify({ speech: "Ref: CLAUDE-1pf" }))).toThrow("returned nothing");
   });
 
   it("finds JSON inside prose or fences, and falls back to the prose itself", () => {
