@@ -33,6 +33,7 @@ import { publishCard } from "./card";
 import { isAgentRunning } from "./liveness";
 import type { AttentionStore } from "./store";
 import { readEndedTurn } from "./turn";
+import { stripRefLines } from "../shared/ref-lines";
 import { HELPER_TITLE, type Summary, type SummaryRequest, type SummarizerDeps } from "./summarize";
 import { createWorkspaceTitleLookup, type WorkspaceTitleLookup } from "./workspaces";
 import {
@@ -237,8 +238,8 @@ export function registerHooks(server: PluginLifecycleRegistration, deps: HookDep
       eventId,
       requestId,
       createdAt: now().toISOString(),
-      headline,
-      detail,
+      headline: stripRefLines(headline).trim(),
+      detail: detail === null ? null : stripRefLines(detail).trim(),
     };
     if (!isAnnounced(agent, reason, config)) {
       // Switched off, or a subagent its parent speaks for: listed in the panel,
@@ -272,8 +273,8 @@ export function registerHooks(server: PluginLifecycleRegistration, deps: HookDep
               title: agent.title,
             },
             reason,
-            headline,
-            detail,
+            headline: base.headline,
+            detail: base.detail,
             output: text.output,
             lastUser: text.lastUser,
           },
@@ -389,12 +390,12 @@ export function registerHooks(server: PluginLifecycleRegistration, deps: HookDep
           interruptedAt.delete(event.agent.id);
           if (stoppedAt !== undefined && now().getTime() - stoppedAt < INTERRUPT_GRACE_MS) return;
           reason = "error";
-          headline = event.outcome.error.message.trim() || "The turn failed";
+          headline = stripRefLines(event.outcome.error.message).trim() || "The turn failed";
           break;
         }
         case "canceled":
           reason = "canceled";
-          headline = event.outcome.reason.trim() || "The turn was canceled";
+          headline = stripRefLines(event.outcome.reason).trim() || "The turn was canceled";
           break;
       }
       const [config, title] = await Promise.all([

@@ -7,6 +7,12 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Every version
 as `@gpambrozio/paseo-herald` and tagged here, so a version is something to install and a line to
 read before you move.
 
+## [0.8.1] — 2026-12-01
+
+### Fixed
+
+- Herald skips script-issued reference IDs when summarizing and speaking agent replies.
+
 ## [0.8.0] — 2026-11-30
 
 ### Added
