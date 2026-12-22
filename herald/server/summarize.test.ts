@@ -6,8 +6,10 @@ import { DEFAULT_SUMMARY_PROMPT } from "../shared/herald";
 import {
   HELPER_TITLE,
   buildPrompt,
+  isSummarizerQuotaFailure,
   parseSummaryText,
   renderPrompt,
+  summarizerProviderChain,
   summarize,
   type SummaryRequest,
 } from "./summarize";
@@ -138,7 +140,55 @@ function fakePaseo(finish: unknown): { paseo: PaseoApi; create: ReturnType<typeo
   return { paseo, create, helper: { handle, archive, respondToPermission } };
 }
 
+describe("summarizerProviderChain", () => {
+  it("deduplicates the primary and fallbacks", () => {
+    expect(summarizerProviderChain("a/m", ["b/m", "a/m", "c/m"])).toEqual(["a/m", "b/m", "c/m"]);
+  });
+});
+
+describe("isSummarizerQuotaFailure", () => {
+  it("matches billing and quota messages", () => {
+    expect(isSummarizerQuotaFailure(new Error("You've hit your weekly limit"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error("out of usage credits"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error("The summary agent tried to use a tool."))).toBe(false);
+  });
+});
+
 describe("summarize", () => {
+  it("tries the next configured pool when the primary hits quota", async () => {
+    const finishes = [
+      { status: "error" as const, final: null, error: "You've hit your weekly limit", lastMessage: null },
+      { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"Backup worked."}' },
+    ];
+    let call = 0;
+    const create = vi.fn(async () => {
+      const finish = finishes[call] ?? finishes[finishes.length - 1]!;
+      call += 1;
+      const archive = vi.fn(async () => ({ archivedAt: "now" }));
+      return {
+        id: `h${call}`,
+        waitForFinish: vi.fn(async () => finish),
+        archive,
+        respondToPermission: vi.fn(async () => {}),
+      };
+    });
+    const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+    const summary = await summarize(request, {
+      paseo,
+      provider: "claude/claude-haiku-4-5",
+      fallbackProviders: ["cursor/composer-2.5"],
+      timeoutMs: 1000,
+    });
+    expect(summary).toEqual({ text: "Backup worked.", model: "cursor/composer-2.5" });
+    expect(create).toHaveBeenCalledTimes(2);
+    expect((create.mock.calls[0]?.[0] as { config: { provider: string } }).config.provider).toBe(
+      "claude/claude-haiku-4-5",
+    );
+    expect((create.mock.calls[1]?.[0] as { config: { provider: string } }).config.provider).toBe(
+      "cursor/composer-2.5",
+    );
+  });
+
   it("creates a delegated, auto-archived helper and returns its sentence", async () => {
     const { paseo, create, helper } = fakePaseo({
       status: "idle",

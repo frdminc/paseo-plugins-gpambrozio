@@ -281,6 +281,7 @@ export function registerHooks(server: PluginLifecycleRegistration, deps: HookDep
           {
             paseo,
             provider: config.summarizer.provider,
+            fallbackProviders: config.summarizer.fallbackProviders,
             timeoutMs: config.summarizer.timeoutMs,
             prompt: config.summarizer.prompt,
             deleteHelper: config.cleanup.deleteHelpers,

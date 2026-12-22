@@ -190,9 +190,17 @@ export const DEFAULT_SUMMARY_PROMPT = [
   'Reply with exactly one JSON object shaped like {"speech": "..."} — the key must be "speech", no code fences, nothing before or after it.',
 ].join("\n");
 
+/** Non-subscription pools tried when the primary summarizer hits quota or billing. */
+export const DEFAULT_SUMMARIZER_FALLBACKS = [
+  "cursor/composer-2.5",
+  "grok/grok-4.7",
+] as const;
+
 export const DEFAULT_SUMMARIZER = {
   /** `provider/model`, the format the Paseo SDK takes. */
   provider: "claude/claude-haiku-4-5",
+  /** Ordered alternate `provider/model` values after quota or billing failures on the primary. */
+  fallbackProviders: [...DEFAULT_SUMMARIZER_FALLBACKS],
   /** How long one summary may take before it is given up on and the fallback is used. */
   timeoutMs: 90_000,
   /** The template the helper's prompt is rendered from. */
@@ -242,6 +250,9 @@ export const HeraldConfigSchema = z.object({
   summarizer: z
     .object({
       provider: z.string().min(1).default(DEFAULT_SUMMARIZER.provider),
+      fallbackProviders: z
+        .array(z.string().min(1))
+        .default([...DEFAULT_SUMMARIZER_FALLBACKS]),
       timeoutMs: z.number().int().min(10_000).max(600_000).default(DEFAULT_SUMMARIZER.timeoutMs),
       /** Blank is not an error: `buildPrompt` reads it as "use the default". */
       prompt: z.string().default(DEFAULT_SUMMARY_PROMPT),

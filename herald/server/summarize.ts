@@ -38,6 +38,8 @@ export interface SummarizerDeps {
   paseo: PaseoApi;
   /** `provider/model`, as the SDK takes it. */
   provider: string;
+  /** Tried in order after quota or billing failures on `provider`. */
+  fallbackProviders?: readonly string[];
   timeoutMs: number;
   /** The user's prompt template. Blank or absent means the default one. */
   prompt?: string;
@@ -211,6 +213,28 @@ interface RetirableHelper {
  * fails. `archive` is true only where the daemon has not already done it:
  * `autoArchive` fires on a finished turn and on nothing else.
  */
+/** De-duplicated provider chain: primary first, then configured fallbacks. */
+export function summarizerProviderChain(primary: string, fallbacks: readonly string[] = []): string[] {
+  const chain: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of [primary, ...fallbacks]) {
+    const trimmed = candidate.trim();
+    if (trimmed === "" || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    chain.push(trimmed);
+  }
+  return chain;
+}
+
+const QUOTA_FAILURE_RE =
+  /weekly limit|usage credit|out of .*credit|payment method|quota|rate limit|billing|spend cap|insufficient/i;
+
+/** True when the helper failed for pool exhaustion rather than a logic or timeout fault. */
+export function isSummarizerQuotaFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return QUOTA_FAILURE_RE.test(message);
+}
+
 async function retire(helper: RetirableHelper, deps: SummarizerDeps, archive: boolean): Promise<void> {
   if (deps.deleteHelper === true) {
     try {
@@ -223,13 +247,17 @@ async function retire(helper: RetirableHelper, deps: SummarizerDeps, archive: bo
   if (archive) await helper.archive().catch(() => {});
 }
 
-export async function summarize(request: SummaryRequest, deps: SummarizerDeps): Promise<Summary> {
+async function summarizeWithProvider(
+  request: SummaryRequest,
+  deps: SummarizerDeps,
+  provider: string,
+): Promise<Summary> {
   if (request.agent.workspaceId === null) {
     throw new Error("The agent has no workspace, so there is nowhere to place a summary helper.");
   }
   const workspace = deps.paseo.workspaces.ref(request.agent.workspaceId);
   const helper = await workspace.agents.create({
-    config: { provider: deps.provider },
+    config: { provider },
     parent: request.agent.id,
     title: HELPER_TITLE,
     autoArchive: true,
@@ -257,7 +285,7 @@ export async function summarize(request: SummaryRequest, deps: SummarizerDeps): 
     if (result.status !== "idle") {
       throw new Error(result.error ?? `The summary agent ended with status ${result.status}.`);
     }
-    const summary = { text: parseSummaryText(result.lastMessage), model: deps.provider };
+    const summary = { text: parseSummaryText(result.lastMessage), model: provider };
     // The turn finished, so autoArchive has it; only a delete is left to do.
     void retire(helper, deps, false);
     return summary;
@@ -267,4 +295,25 @@ export async function summarize(request: SummaryRequest, deps: SummarizerDeps): 
     void retire(helper, deps, true);
     throw error;
   }
+}
+
+export async function summarize(request: SummaryRequest, deps: SummarizerDeps): Promise<Summary> {
+  const chain = summarizerProviderChain(deps.provider, deps.fallbackProviders ?? []);
+  let lastError: unknown;
+  for (let index = 0; index < chain.length; index++) {
+    const provider = chain[index] ?? deps.provider;
+    try {
+      return await summarizeWithProvider(request, deps, provider);
+    } catch (error) {
+      lastError = error;
+      const hasNext = index < chain.length - 1;
+      if (!hasNext || !isSummarizerQuotaFailure(error)) {
+        throw error;
+      }
+      console.error(
+        `[herald] summary on ${provider} hit quota or billing (${error instanceof Error ? error.message : error}); trying ${chain[index + 1]}`,
+      );
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }

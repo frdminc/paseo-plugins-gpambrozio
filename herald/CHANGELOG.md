@@ -7,6 +7,13 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Every version
 as `@gpambrozio/paseo-herald` and tagged here, so a version is something to install and a line to
 read before you move.
 
+## [Unreleased]
+
+### Changed
+
+- Summary helpers retry configured fallback `provider/model` pools when the primary hits quota or
+  billing errors, before publishing `Summary failed` in the timeline card.
+
 ## [0.9.0] — 2026-12-13
 
 ### Changed
