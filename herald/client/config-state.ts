@@ -26,6 +26,7 @@ export type ConfigSaveResult =
 export class ConfigSaveTracker {
   private persisted: HeraldConfig | null = null;
   private sequence = 0;
+  private queue: Promise<void> = Promise.resolve();
 
   loaded(config: HeraldConfig): HeraldConfig {
     this.persisted = config;
@@ -36,27 +37,35 @@ export class ConfigSaveTracker {
     return this.persisted;
   }
 
-  async save(
+  save(
     next: HeraldConfig,
     write: (config: HeraldConfig) => Promise<HeraldConfig>,
     apply: (config: HeraldConfig) => void,
   ): Promise<ConfigSaveResult> {
     const token = ++this.sequence;
     apply(next);
-    try {
-      const saved = await write(next);
-      if (token !== this.sequence) return { ok: null, stale: true };
-      this.persisted = saved;
-      apply(saved);
-      return { ok: true, stale: false };
-    } catch (caught) {
-      if (token !== this.sequence) return { ok: null, stale: true };
-      if (this.persisted !== null) apply(this.persisted);
-      return {
-        ok: false,
-        stale: false,
-        error: caught instanceof Error ? caught.message : String(caught),
-      };
-    }
+    const self = this;
+    const run = this.queue.then(async function executeSave(): Promise<ConfigSaveResult> {
+      try {
+        const saved = await write(next);
+        self.persisted = saved;
+        if (token !== self.sequence) return { ok: null, stale: true };
+        apply(saved);
+        return { ok: true, stale: false };
+      } catch (caught) {
+        if (token !== self.sequence) return { ok: null, stale: true };
+        if (self.persisted !== null) apply(self.persisted);
+        return {
+          ok: false,
+          stale: false,
+          error: caught instanceof Error ? caught.message : String(caught),
+        };
+      }
+    });
+    this.queue = run.then(
+      function () {},
+      function () {},
+    );
+    return run;
   }
 }

@@ -325,13 +325,26 @@ const QUOTA_UNDERSCORE_CODES = [
   "over_quota",
 ].join("|");
 
+const KEY_START = String.raw`(?:^|[\s{,(\[])`;
+const VALUE_END = String.raw`(?=$|[\s,}\])!;:])`;
+const STATUS_KEYS = String.raw`http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|http[ _-]?status|error(?:[ _-]?code)?|code`;
+const CODE_KEYS = String.raw`code|error(?:[ _-]?code)?|type|reason|status`;
+
+function quotedOrBare(inner: string): string {
+  return String.raw`(?:"(?:${inner})"|'(?:${inner})'|(?:${inner}))`;
+}
+
+function keyValuePattern(keys: string, values: string): string {
+  return String.raw`${KEY_START}${quotedOrBare(keys)}[ \t]*[:=][ \t]*${quotedOrBare(values)}${VALUE_END}`;
+}
+
 const AUTH_OR_PERMISSION_RE = new RegExp(
   [
-    String.raw`["']?(?:http(?:\/\d(?:\.\d)?)?|status(?:[\s_-]?code)?|http[\s_-]?status|error(?:[\s_-]?code)?|code)["']?\s*[:=]\s*["']?(?:401|403)["']?(?=\b|["',}\s]|$)`,
-    String.raw`\b(?:http(?:\/\d(?:\.\d)?)?|status(?:\s+code)?|error(?:\s+code)?)\s+(?:401|403)\b`,
+    keyValuePattern(STATUS_KEYS, "401|403"),
+    String.raw`${KEY_START}(?:http(?:\/\d(?:\.\d)?)?|status(?:[ \t]+code)?|error(?:[ \t]+code)?)[ \t]+(?:401|403)${VALUE_END}`,
     String.raw`\b(?:401\s+unauthorized|403\s+forbidden)\b`,
-    String.raw`["']?(?:code|error(?:[\s_-]?code)?|type|reason|status)["']?\s*[:=]\s*["']?(?:${TERMINAL_UNDERSCORE_CODES}|unauthorized|unauthenticated|forbidden)["']?(?=\b|["',}\s]|$)`,
-    String.raw`^\s*(?:(?:api|http|rpc|grpc|provider)?\s*error\s*[:\-]\s*|(?:401|403)\s+)?(?:${TERMINAL_UNDERSCORE_CODES})(?:\s*[:\-].*|\s*$)`,
+    keyValuePattern(CODE_KEYS, `${TERMINAL_UNDERSCORE_CODES}|unauthorized|unauthenticated|forbidden`),
+    String.raw`^\s*(?:(?:(?:api|http|rpc|grpc|provider)\s+)?error[ \t]*[:\-][ \t]*|(?:401|403)[ \t]+)?(?:${TERMINAL_UNDERSCORE_CODES})(?:[ \t]*:|[ \t]+-[ \t]|[ \t]*$)`,
     String.raw`\b(?:unauthorized|unauthenticated|forbidden)\b`,
     String.raw`\bpermission(?:s)?\s+denied\b|\baccess\s+denied\b`,
     String.raw`\binsufficient\s+(?:permissions?|privileges?|scopes?|roles?|access)\b`,
@@ -347,16 +360,16 @@ const AUTH_OR_PERMISSION_RE = new RegExp(
 const QUOTA_FAILURE_RE = new RegExp(
   [
     String.raw`\b429\s+too\s+many\s+requests\b|\btoo\s+many\s+requests\b`,
-    String.raw`["']?(?:http(?:\/\d(?:\.\d)?)?|status(?:[\s_-]?code)?|http[\s_-]?status|error(?:[\s_-]?code)?|code)["']?\s*[:=]\s*["']?(?:429|402)["']?(?=\b|["',}\s]|$)`,
-    String.raw`\b(?:http(?:\/\d(?:\.\d)?)?|status(?:\s+code)?|error(?:\s+code)?)\s+(?:429|402)\b`,
-    String.raw`["']?(?:code|error(?:[\s_-]?code)?|type|reason|status)["']?\s*[:=]\s*["']?(?:${QUOTA_UNDERSCORE_CODES})["']?(?=\b|["',}\s]|$)`,
-    String.raw`^\s*(?:(?:api|http|rpc|grpc|provider)?\s*error\s*[:\-]\s*|(?:429|402)\s+)?(?:${QUOTA_UNDERSCORE_CODES})(?:\s*[:\-].*|\s*$)`,
+    keyValuePattern(STATUS_KEYS, "429|402"),
+    String.raw`${KEY_START}(?:http(?:\/\d(?:\.\d)?)?|status(?:[ \t]+code)?|error(?:[ \t]+code)?)[ \t]+(?:429|402)${VALUE_END}`,
+    keyValuePattern(CODE_KEYS, QUOTA_UNDERSCORE_CODES),
+    String.raw`^\s*(?:(?:(?:api|http|rpc|grpc|provider)\s+)?error[ \t]*[:\-][ \t]*|(?:429|402)[ \t]+)?(?:${QUOTA_UNDERSCORE_CODES})(?:[ \t]*:|[ \t]+-[ \t]|[ \t]*$)`,
     String.raw`\bresource[\s-]+exhausted\b`,
     String.raw`\brate[\s-]+limited\b|\brate[\s-]+limit[\s-]+(?:exceeded|reached|hit|error)\b`,
-    String.raw`\b(?:hit|reached|exceeded|over)\s+(?:your\s+|the\s+)?rate[\s-]+limits?\b`,
+    String.raw`\b(?:hit|reached|exceeded|over)\s+(?:(?:your|the)\s+)?rate[\s-]+limits?\b`,
     String.raw`\b(?:weekly|daily|monthly|hourly|usage|spend|spending|credit)\s+limit\s+(?:reached|exceeded|hit)\b`,
-    String.raw`\b(?:hit|reached|exceeded|over)\s+(?:your\s+|the\s+)?(?:weekly|daily|monthly|hourly|usage|spend|spending|credit)\s+limit\b`,
-    String.raw`\bspend[\s-]+cap\s+(?:reached|exceeded|hit)\b|\b(?:hit|reached|exceeded|over)\s+(?:your\s+|the\s+)?spend[\s-]+cap\b`,
+    String.raw`\b(?:hit|reached|exceeded|over)\s+(?:(?:your|the)\s+)?(?:weekly|daily|monthly|hourly|usage|spend|spending|credit)\s+limit\b`,
+    String.raw`\bspend[\s-]+cap\s+(?:reached|exceeded|hit)\b|\b(?:hit|reached|exceeded|over)\s+(?:(?:your|the)\s+)?spend[\s-]+cap\b`,
     String.raw`\b(?:quota\s+(?:exceeded|exhausted|depleted|reached)|exceeded\s+(?:your\s+)?(?:current\s+)?quota|over[\s-]+quota|out\s+of\s+quota|insufficient[\s-]+quota)\b`,
     String.raw`\bout\s+of\s+(?:usage\s+)?credits?\b|\binsufficient\s+(?:credits?|funds?|balance)\b`,
     String.raw`\bcredit\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|empty|zero)\b|\bno\s+(?:remaining\s+)?(?:usage\s+)?credits?\b`,
@@ -368,7 +381,8 @@ const QUOTA_FAILURE_RE = new RegExp(
 );
 
 const MAX_ERROR_CAUSE_DEPTH = 4;
-const MAX_JSON_SCAN_CHARS = 8192;
+const MAX_CLASSIFY_MESSAGE_CHARS = 8192;
+const MAX_JSON_SCAN_CHARS = MAX_CLASSIFY_MESSAGE_CHARS;
 const MAX_EMBEDDED_JSON_OBJECTS = 4;
 
 interface ErrorChainResult {
@@ -400,14 +414,21 @@ function collectErrorChain(error: unknown): ErrorChainResult {
   return { nodes, truncated: false };
 }
 
-function extractEmbeddedJsonObjects(text: string): Record<string, unknown>[] {
+interface EmbeddedJsonScan {
+  objects: Record<string, unknown>[];
+  remainingText: string;
+  truncated: boolean;
+}
+
+function extractEmbeddedJsonObjects(text: string): EmbeddedJsonScan {
   const objects: Record<string, unknown>[] = [];
+  const replacedSpans: Array<[number, number]> = [];
   const limit = Math.min(text.length, MAX_JSON_SCAN_CHARS);
   let depth = 0;
   let start = -1;
   let inString = false;
   let escaped = false;
-  for (let i = 0; i < limit && objects.length < MAX_EMBEDDED_JSON_OBJECTS; i++) {
+  for (let i = 0; i < limit; i++) {
     const ch = text[i];
     if (depth > 0) {
       if (inString) {
@@ -429,9 +450,19 @@ function extractEmbeddedJsonObjects(text: string): Record<string, unknown>[] {
         if (depth === 0 && start !== -1) {
           try {
             const parsed = asRecord(JSON.parse(text.slice(start, i + 1)));
-            if (parsed !== null) objects.push(parsed);
+            if (parsed !== null) {
+              objects.push(parsed);
+              replacedSpans.push([start, i + 1]);
+              if (objects.length >= MAX_EMBEDDED_JSON_OBJECTS) {
+                if (text.indexOf("{", i + 1) !== -1) {
+                  return { objects, remainingText: "", truncated: true };
+                }
+                start = -1;
+                break;
+              }
+            }
           } catch {
-            // Malformed or partial JSON falls back to regex checks.
+            // Malformed JSON span remains in `remainingText` for strict boundary regex checks.
           }
           start = -1;
         }
@@ -445,11 +476,25 @@ function extractEmbeddedJsonObjects(text: string): Record<string, unknown>[] {
       escaped = false;
     }
   }
-  return objects;
+  if (depth > 0) {
+    return { objects, remainingText: "", truncated: true };
+  }
+  if (replacedSpans.length === 0) {
+    return { objects, remainingText: text, truncated: false };
+  }
+  const parts: string[] = [];
+  let offset = 0;
+  for (const [spanStart, spanEnd] of replacedSpans) {
+    if (spanStart > offset) parts.push(text.slice(offset, spanStart));
+    parts.push(" ");
+    offset = spanEnd;
+  }
+  if (offset < text.length) parts.push(text.slice(offset));
+  return { objects, remainingText: parts.join(""), truncated: false };
 }
 
 function parseHttpStatus(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "number" && Number.isInteger(value)) return value;
   if (typeof value === "string") {
     const trimmed = value.trim();
     if (/^\d{3}$/.test(trimmed)) return Number(trimmed);
@@ -525,29 +570,45 @@ function extractStructuredMessages(record: Record<string, unknown>): string[] {
   if (typeof record.message === "string") messages.push(record.message);
   const nestedError = asRecord(record.error);
   if (nestedError !== null && typeof nestedError.message === "string") messages.push(nestedError.message);
+  const response = asRecord(record.response);
+  const responseError = asRecord(response?.error);
+  if (responseError !== null && typeof responseError.message === "string") messages.push(responseError.message);
   return messages;
 }
 
 /**
  * True only when the helper failed for explicit pool exhaustion, billing, or
  * rate limiting. Authentication, authorization, and tool-permission failures
- * are always terminal (never retried on another pool).
+ * are always terminal (never retried on another pool). Fails closed when the
+ * cause chain, message length, or embedded JSON scan is truncated.
  */
 export function isSummarizerQuotaFailure(error: unknown): boolean {
   const { nodes, truncated } = collectErrorChain(error);
   // Fail closed when the cause chain extends beyond MAX_ERROR_CAUSE_DEPTH so a
   // deeper terminal auth/permission error can never be masked by a quota wrapper.
   if (truncated) return false;
-  const inspected = nodes.map((node) => {
+  const inspected: Array<{
+    node: unknown;
+    remainingText: string;
+    structured: unknown[];
+    embeddedMessages: string[];
+  }> = [];
+  for (const node of nodes) {
     const message = extractMessage(node);
-    const embedded = extractEmbeddedJsonObjects(message);
-    return {
+    if (message.length > MAX_CLASSIFY_MESSAGE_CHARS) return false;
+    const nodeRecord = asRecord(node);
+    const nodeMessages = nodeRecord === null ? [] : extractStructuredMessages(nodeRecord);
+    const extracted = extractEmbeddedJsonObjects(message);
+    if (extracted.truncated) return false;
+    const embeddedMessages = [...nodeMessages, ...extracted.objects.flatMap(extractStructuredMessages)];
+    if (embeddedMessages.some((msg) => msg.length > MAX_CLASSIFY_MESSAGE_CHARS)) return false;
+    inspected.push({
       node,
-      message,
-      structured: [node, ...embedded],
-      embeddedMessages: embedded.flatMap(extractStructuredMessages),
-    };
-  });
+      remainingText: extracted.remainingText,
+      structured: [node, ...extracted.objects],
+      embeddedMessages,
+    });
+  }
   // Pass 1: terminal errors anywhere in the cause chain or embedded JSON always win.
   for (const entry of inspected) {
     if (entry.node instanceof TerminalSummarizerError) return false;
@@ -555,7 +616,7 @@ export function isSummarizerQuotaFailure(error: unknown): boolean {
       if (extractStatuses(item).some((status) => status === 401 || status === 403)) return false;
       if (extractCodes(item).some((code) => TERMINAL_ERROR_CODES.has(code))) return false;
     }
-    if (AUTH_OR_PERMISSION_RE.test(entry.message)) return false;
+    if (AUTH_OR_PERMISSION_RE.test(entry.remainingText)) return false;
     if (entry.embeddedMessages.some((msg) => AUTH_OR_PERMISSION_RE.test(msg))) return false;
   }
   // Pass 2: explicit quota/billing/rate-limit status, code, or exhaustion phrase.
@@ -564,7 +625,7 @@ export function isSummarizerQuotaFailure(error: unknown): boolean {
       if (extractStatuses(item).some((status) => status === 429 || status === 402)) return true;
       if (extractCodes(item).some((code) => QUOTA_ERROR_CODES.has(code))) return true;
     }
-    if (QUOTA_FAILURE_RE.test(entry.message)) return true;
+    if (QUOTA_FAILURE_RE.test(entry.remainingText)) return true;
     if (entry.embeddedMessages.some((msg) => QUOTA_FAILURE_RE.test(msg))) return true;
   }
   return false;
