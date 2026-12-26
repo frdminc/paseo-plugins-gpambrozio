@@ -421,6 +421,8 @@ interface EmbeddedJsonScan {
   truncated: boolean;
 }
 
+const SIMPLE_PLACEHOLDER_RE = /^\{[A-Za-z0-9._-]+\}$/;
+
 function extractEmbeddedJsonObjects(text: string, maxObjects = MAX_EMBEDDED_JSON_OBJECTS): EmbeddedJsonScan {
   if (maxObjects <= 0) {
     return text.includes("{")
@@ -454,21 +456,28 @@ function extractEmbeddedJsonObjects(text: string, maxObjects = MAX_EMBEDDED_JSON
       if (ch === "}") {
         depth -= 1;
         if (depth === 0 && start !== -1) {
+          const span = text.slice(start, i + 1);
           try {
-            const parsed = asRecord(JSON.parse(text.slice(start, i + 1)));
-            if (parsed !== null) {
-              objects.push(parsed);
-              replacedSpans.push([start, i + 1]);
-              if (objects.length >= maxObjects) {
-                if (text.indexOf("{", i + 1) !== -1) {
-                  return { objects, remainingText: "", truncated: true };
-                }
-                start = -1;
-                break;
+            const parsed = asRecord(JSON.parse(span));
+            if (parsed === null) {
+              return { objects, remainingText: "", truncated: true };
+            }
+            objects.push(parsed);
+            replacedSpans.push([start, i + 1]);
+            if (objects.length >= maxObjects) {
+              if (text.indexOf("{", i + 1) !== -1) {
+                return { objects, remainingText: "", truncated: true };
               }
+              start = -1;
+              break;
             }
           } catch {
-            // Malformed JSON span remains in `remainingText` for strict boundary regex checks.
+            // Fail closed on ambiguous/malformed object-shaped spans so metadata
+            // inside invalid JSON cannot leak into raw field regexes; allow only
+            // benign single-token placeholders like `{user_id}` or `{model}`.
+            if (!SIMPLE_PLACEHOLDER_RE.test(span)) {
+              return { objects, remainingText: "", truncated: true };
+            }
           }
           start = -1;
         }
@@ -508,80 +517,63 @@ function parseHttpStatus(value: unknown): number | null {
   return null;
 }
 
-function extractStatuses(node: unknown): number[] {
+function recognizedEnvelopes(node: unknown): Record<string, unknown>[] {
   const record = asRecord(node);
   if (record === null) return [];
+  const envelopes: Record<string, unknown>[] = [record];
   const response = asRecord(record.response);
+  if (response !== null) envelopes.push(response);
   const nestedError = asRecord(record.error);
+  if (nestedError !== null) envelopes.push(nestedError);
   const responseError = asRecord(response?.error);
-  const candidates = [
-    record.status,
-    record.statusCode,
-    record.status_code,
-    record.httpStatus,
-    record.http_status,
-    record.code,
-    record.errorCode,
-    record.error_code,
-    response?.status,
-    response?.statusCode,
-    response?.status_code,
-    nestedError?.status,
-    nestedError?.statusCode,
-    nestedError?.status_code,
-    nestedError?.httpStatus,
-    nestedError?.http_status,
-    nestedError?.code,
-    nestedError?.errorCode,
-    nestedError?.error_code,
-    responseError?.status,
-    responseError?.statusCode,
-    responseError?.status_code,
-    responseError?.code,
-    responseError?.errorCode,
-    responseError?.error_code,
-  ];
+  if (responseError !== null) envelopes.push(responseError);
+  return envelopes;
+}
+
+function extractStatuses(node: unknown): number[] {
   const statuses: number[] = [];
-  for (const candidate of candidates) {
-    const parsed = parseHttpStatus(candidate);
-    if (parsed !== null) statuses.push(parsed);
+  for (const env of recognizedEnvelopes(node)) {
+    const candidates = [
+      env.status,
+      env.statusCode,
+      env.status_code,
+      env["status-code"],
+      env.httpStatus,
+      env.http_status,
+      env["http-status"],
+      env.http,
+      env.code,
+      env.errorCode,
+      env.error_code,
+      env["error-code"],
+      env.error,
+    ];
+    for (const candidate of candidates) {
+      const parsed = parseHttpStatus(candidate);
+      if (parsed !== null) statuses.push(parsed);
+    }
   }
   return statuses;
 }
 
 function extractCodes(node: unknown): string[] {
-  const record = asRecord(node);
-  if (record === null) return [];
-  const response = asRecord(record.response);
-  const nestedError = asRecord(record.error);
-  const responseError = asRecord(response?.error);
-  const candidates = [
-    record.code,
-    record.errorCode,
-    record.error_code,
-    record.type,
-    record.reason,
-    record.status,
-    record.error,
-    nestedError?.code,
-    nestedError?.errorCode,
-    nestedError?.error_code,
-    nestedError?.type,
-    nestedError?.reason,
-    nestedError?.status,
-    responseError?.code,
-    responseError?.errorCode,
-    responseError?.error_code,
-    responseError?.type,
-    responseError?.reason,
-    responseError?.status,
-    response?.error,
-  ];
   const codes: string[] = [];
-  for (const candidate of candidates) {
-    if (typeof candidate === "string") {
-      const normalized = candidate.trim().toLowerCase();
-      if (normalized !== "") codes.push(normalized);
+  for (const env of recognizedEnvelopes(node)) {
+    const candidates = [
+      env.code,
+      env.errorCode,
+      env.error_code,
+      env["error-code"],
+      env.type,
+      env.reason,
+      env.status,
+      env.error,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === "string") {
+        const normalized = candidate.trim().toLowerCase();
+        if (normalized !== "") codes.push(normalized);
+      }
     }
   }
   return codes;
@@ -604,11 +596,14 @@ function extractNestedStructuredMessages(record: Record<string, unknown>): strin
     if (nestedError !== null && typeof nestedError.message === "string") messages.push(nestedError.message);
   }
   const response = asRecord(record.response);
-  if (typeof response?.error === "string") {
-    messages.push(response.error);
-  } else {
-    const responseError = asRecord(response?.error);
-    if (responseError !== null && typeof responseError.message === "string") messages.push(responseError.message);
+  if (response !== null) {
+    if (typeof response.message === "string") messages.push(response.message);
+    if (typeof response.error === "string") {
+      messages.push(response.error);
+    } else {
+      const responseError = asRecord(response.error);
+      if (responseError !== null && typeof responseError.message === "string") messages.push(responseError.message);
+    }
   }
   return messages;
 }
