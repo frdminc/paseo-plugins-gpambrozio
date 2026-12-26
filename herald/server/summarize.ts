@@ -325,8 +325,11 @@ const QUOTA_UNDERSCORE_CODES = [
   "over_quota",
 ].join("|");
 
+const MASKED_SPAN_SENTINEL = "\u001f";
 const KEY_START = String.raw`(?:^|[\s{,(\[])`;
 const VALUE_END = String.raw`(?=$|[\s,}\])!;:])`;
+const TERMINAL_KEY_START = String.raw`(?:^|[\s{,(\[\u001f])`;
+const TERMINAL_VALUE_END = String.raw`(?=$|[\s,}\])!;:\u001f])`;
 const STATUS_KEYS = String.raw`http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|http[ _-]?status|error(?:[ _-]?code)?|code`;
 const CODE_KEYS = String.raw`code|error(?:[ _-]?code)?|type|reason|status`;
 
@@ -334,16 +337,26 @@ function quotedOrBare(inner: string): string {
   return String.raw`(?:"(?:${inner})"|'(?:${inner})'|(?:${inner}))`;
 }
 
-function keyValuePattern(keys: string, values: string): string {
-  return String.raw`${KEY_START}${quotedOrBare(keys)}[ \t]*[:=][ \t]*${quotedOrBare(values)}${VALUE_END}`;
+function keyValuePattern(
+  keys: string,
+  values: string,
+  keyStart = KEY_START,
+  valueEnd = VALUE_END,
+): string {
+  return String.raw`${keyStart}${quotedOrBare(keys)}[ \t]*[:=][ \t]*${quotedOrBare(values)}${valueEnd}`;
 }
 
 const AUTH_OR_PERMISSION_RE = new RegExp(
   [
-    keyValuePattern(STATUS_KEYS, "401|403"),
-    String.raw`${KEY_START}(?:http(?:\/\d(?:\.\d)?)?|status(?:[ \t]+code)?|error(?:[ \t]+code)?)[ \t]+(?:401|403)${VALUE_END}`,
+    keyValuePattern(STATUS_KEYS, "401|403", TERMINAL_KEY_START, TERMINAL_VALUE_END),
+    String.raw`${TERMINAL_KEY_START}(?:http(?:\/\d(?:\.\d)?)?|status(?:[ \t]+code)?|error(?:[ \t]+code)?)[ \t]+(?:401|403)${TERMINAL_VALUE_END}`,
     String.raw`\b(?:401\s+unauthorized|403\s+forbidden)\b`,
-    keyValuePattern(CODE_KEYS, `${TERMINAL_UNDERSCORE_CODES}|unauthorized|unauthenticated|forbidden`),
+    keyValuePattern(
+      CODE_KEYS,
+      `${TERMINAL_UNDERSCORE_CODES}|unauthorized|unauthenticated|forbidden`,
+      TERMINAL_KEY_START,
+      TERMINAL_VALUE_END,
+    ),
     String.raw`^\s*(?:(?:(?:api|http|rpc|grpc|provider)\s+)?error[ \t]*[:\-][ \t]*|(?:401|403)[ \t]+)?(?:${TERMINAL_UNDERSCORE_CODES})(?:[ \t]*:|[ \t]+-[ \t]|[ \t]*$)`,
     String.raw`\b(?:unauthorized|unauthenticated|forbidden)\b`,
     String.raw`\bpermission(?:s)?\s+denied\b|\baccess\s+denied\b`,
@@ -474,10 +487,12 @@ function extractEmbeddedJsonObjects(text: string, maxObjects = MAX_EMBEDDED_JSON
           } catch {
             // Fail closed on ambiguous/malformed object-shaped spans so metadata
             // inside invalid JSON cannot leak into raw field regexes; allow only
-            // benign single-token placeholders like `{user_id}` or `{model}`.
+            // benign single-token placeholders like `{user_id}` or `{model}`,
+            // masked as opaque sentinels without consuming `maxObjects`.
             if (!SIMPLE_PLACEHOLDER_RE.test(span)) {
               return { objects, remainingText: "", truncated: true };
             }
+            replacedSpans.push([start, i + 1]);
           }
           start = -1;
         }
@@ -501,7 +516,7 @@ function extractEmbeddedJsonObjects(text: string, maxObjects = MAX_EMBEDDED_JSON
   let offset = 0;
   for (const [spanStart, spanEnd] of replacedSpans) {
     if (spanStart > offset) parts.push(text.slice(offset, spanStart));
-    parts.push(" ");
+    parts.push(MASKED_SPAN_SENTINEL);
     offset = spanEnd;
   }
   if (offset < text.length) parts.push(text.slice(offset));

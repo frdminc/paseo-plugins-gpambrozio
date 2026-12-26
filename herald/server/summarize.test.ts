@@ -260,6 +260,7 @@ describe("isSummarizerQuotaFailure", () => {
     expect(isSummarizerQuotaFailure(new Error('{"status":429,"message":"Too many requests","metadata":{"status":403}}'))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error('{"message":"Request failed","response":{"http_status":429}}'))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("Rate limit exceeded for {user_id}"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error("Rate limit exceeded for {forbidden}"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("429 Too Many Requests: 403 requests/min exceeded"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("You've hit your weekly limit (403 credits used)"))).toBe(true);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { status: 429 }))).toBe(true);
@@ -298,6 +299,14 @@ describe("isSummarizerQuotaFailure", () => {
     expect(isSummarizerQuotaFailure(new Error("{metadata {status 429}}"))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error("{status: 429}"))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error("{status=429}"))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error("Unknown template variable {rate-limit-exceeded}"))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error("HTTP{x}429"))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error('HTTP{"a":1}429'))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error("rate{x}limit{y}exceeded"))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error("{prefix}status=429"))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error("status=429{suffix}"))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error('HTTP 403{"message":"rate limit exceeded"}'))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error('{"message":"rate limit exceeded"}HTTP 403'))).toBe(false);
     expect(
       isSummarizerQuotaFailure({ error: { message: '{"message":"Request failed","metadata":{"status":429}}' } }),
     ).toBe(false);
@@ -542,6 +551,11 @@ describe("summarize", () => {
       '{"message":"Request failed","metadata":{"status":429},}',
       "{metadata {status 429}}",
       "{status: 429}",
+      "Unknown template variable {rate-limit-exceeded}",
+      "HTTP{x}429",
+      'HTTP{"a":1}429',
+      'HTTP 403{"message":"rate limit exceeded"}',
+      '{"message":"rate limit exceeded"}HTTP 403',
       `Rate limit exceeded ${"x".repeat(8200)}`,
       '{}{}{}{}{"status":429}',
       '{"status":429}{}{}{}{}',
@@ -573,6 +587,7 @@ describe("summarize", () => {
       "Provider's response: {\"status\":429,\"message\":\"try again\"}",
       '{"status":429,"message":"Too many requests","metadata":{"status":403}}',
       "Rate limit exceeded for {user_id}",
+      "Rate limit exceeded for {forbidden}",
       "billing_hard_limit_reached",
       '{"code":"billing_hard_limit_reached"}',
       '{"status":429}',
