@@ -256,6 +256,8 @@ describe("isSummarizerQuotaFailure", () => {
     expect(isSummarizerQuotaFailure(new Error("status 403.1; Rate limit exceeded"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error('{"code":"\\u0072ate_limit_error"}'))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("Provider's response: {\"status\":429,\"message\":\"try again\"}"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error('prefix " {"status":429,"message":"try again"}'))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error('{"status":429,"message":"Too many requests","metadata":{"status":403}}'))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("429 Too Many Requests: 403 requests/min exceeded"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("You've hit your weekly limit (403 credits used)"))).toBe(true);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { status: 429 }))).toBe(true);
@@ -281,7 +283,56 @@ describe("isSummarizerQuotaFailure", () => {
     expect(isSummarizerQuotaFailure(new Error("rate_limit_error-policy"))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error('{"status":"\\u0034\\u0030\\u0033","message":"rate limit exceeded"}'))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error("Provider's response: {\"status\":403,\"message\":\"rate limit exceeded\"}"))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error('prefix " {"status":403,"message":"rate limit exceeded"}'))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error('{"message":"Request failed","metadata":{"status":429}}'))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error('{"error":"invalid_api_key","message":"rate limit exceeded"}'))).toBe(false);
+    expect(
+      isSummarizerQuotaFailure({ error: { message: '{"message":"Request failed","metadata":{"status":429}}' } }),
+    ).toBe(false);
+    expect(
+      isSummarizerQuotaFailure(
+        new Error('{"message":"{\\"message\\":\\"Request failed\\",\\"metadata\\":{\\"status\\":429}}"}'),
+      ),
+    ).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error('{"status":429,"message":"rate limit exceeded'))).toBe(false);
+    expect(
+      isSummarizerQuotaFailure({ message: "short", error: { message: `Rate limit exceeded ${"x".repeat(8200)}` } }),
+    ).toBe(false);
     expect(isSummarizerQuotaFailure(new Error(`Rate limit exceeded ${"x".repeat(8200)}`))).toBe(false);
+    const deepQuota = JSON.stringify({
+      message: JSON.stringify({
+        message: JSON.stringify({
+          message: JSON.stringify({
+            message: JSON.stringify({ status: 429, message: "Rate limit exceeded" }),
+          }),
+        }),
+      }),
+    });
+    expect(isSummarizerQuotaFailure(new Error(deepQuota))).toBe(false);
+    const deepTerminal = JSON.stringify({
+      status: 429,
+      message: JSON.stringify({
+        message: JSON.stringify({
+          message: JSON.stringify({
+            message: JSON.stringify({ status: 403 }),
+          }),
+        }),
+      }),
+    });
+    expect(isSummarizerQuotaFailure(new Error(deepTerminal))).toBe(false);
+    const manyTextScans = JSON.stringify({
+      status: 429,
+      message: JSON.stringify({ message: "a", error: { message: "b" }, response: { error: { message: "c" } } }),
+      error: {
+        message: JSON.stringify({ message: "d", error: { message: "e" }, response: { error: { message: "f" } } }),
+      },
+      response: {
+        error: {
+          message: JSON.stringify({ message: "g", error: { message: "h" }, response: { error: { message: "i" } } }),
+        },
+      },
+    });
+    expect(isSummarizerQuotaFailure(new Error(manyTextScans))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error('{}{}{}{}{"status":429}'))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error('{"status":429}{}{}{}{}'))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error(`${" ".repeat(8000)}x`))).toBe(false);
@@ -469,6 +520,9 @@ describe("summarize", () => {
       "rate_limit_error-policy",
       '{"status":"\\u0034\\u0030\\u0033","message":"rate limit exceeded"}',
       "Provider's response: {\"status\":403,\"message\":\"rate limit exceeded\"}",
+      '{"message":"Request failed","metadata":{"status":429}}',
+      '{"message":"{\\"message\\":\\"Request failed\\",\\"metadata\\":{\\"status\\":429}}"}',
+      '{"error":"invalid_api_key","message":"rate limit exceeded"}',
       `Rate limit exceeded ${"x".repeat(8200)}`,
       '{}{}{}{}{"status":429}',
       '{"status":429}{}{}{}{}',
@@ -498,6 +552,7 @@ describe("summarize", () => {
       "status 403.1; Rate limit exceeded",
       '{"code":"\\u0072ate_limit_error"}',
       "Provider's response: {\"status\":429,\"message\":\"try again\"}",
+      '{"status":429,"message":"Too many requests","metadata":{"status":403}}',
       "billing_hard_limit_reached",
       '{"code":"billing_hard_limit_reached"}',
       '{"status":429}',

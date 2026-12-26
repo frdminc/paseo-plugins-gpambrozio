@@ -384,6 +384,7 @@ const MAX_ERROR_CAUSE_DEPTH = 4;
 const MAX_CLASSIFY_MESSAGE_CHARS = 8192;
 const MAX_JSON_SCAN_CHARS = MAX_CLASSIFY_MESSAGE_CHARS;
 const MAX_EMBEDDED_JSON_OBJECTS = 4;
+const MAX_TEXT_SCANS_PER_NODE = 8;
 
 interface ErrorChainResult {
   nodes: unknown[];
@@ -420,7 +421,12 @@ interface EmbeddedJsonScan {
   truncated: boolean;
 }
 
-function extractEmbeddedJsonObjects(text: string): EmbeddedJsonScan {
+function extractEmbeddedJsonObjects(text: string, maxObjects = MAX_EMBEDDED_JSON_OBJECTS): EmbeddedJsonScan {
+  if (maxObjects <= 0) {
+    return text.includes("{")
+      ? { objects: [], remainingText: "", truncated: true }
+      : { objects: [], remainingText: text, truncated: false };
+  }
   const objects: Record<string, unknown>[] = [];
   const replacedSpans: Array<[number, number]> = [];
   const limit = Math.min(text.length, MAX_JSON_SCAN_CHARS);
@@ -453,7 +459,7 @@ function extractEmbeddedJsonObjects(text: string): EmbeddedJsonScan {
             if (parsed !== null) {
               objects.push(parsed);
               replacedSpans.push([start, i + 1]);
-              if (objects.length >= MAX_EMBEDDED_JSON_OBJECTS) {
+              if (objects.length >= maxObjects) {
                 if (text.indexOf("{", i + 1) !== -1) {
                   return { objects, remainingText: "", truncated: true };
                 }
@@ -511,14 +517,29 @@ function extractStatuses(node: unknown): number[] {
   const candidates = [
     record.status,
     record.statusCode,
+    record.status_code,
     record.httpStatus,
+    record.http_status,
+    record.code,
+    record.errorCode,
+    record.error_code,
     response?.status,
     response?.statusCode,
+    response?.status_code,
     nestedError?.status,
     nestedError?.statusCode,
+    nestedError?.status_code,
     nestedError?.httpStatus,
+    nestedError?.http_status,
+    nestedError?.code,
+    nestedError?.errorCode,
+    nestedError?.error_code,
     responseError?.status,
     responseError?.statusCode,
+    responseError?.status_code,
+    responseError?.code,
+    responseError?.errorCode,
+    responseError?.error_code,
   ];
   const statuses: number[] = [];
   for (const candidate of candidates) {
@@ -537,15 +558,24 @@ function extractCodes(node: unknown): string[] {
   const candidates = [
     record.code,
     record.errorCode,
+    record.error_code,
     record.type,
     record.reason,
+    record.status,
+    record.error,
     nestedError?.code,
     nestedError?.errorCode,
+    nestedError?.error_code,
     nestedError?.type,
     nestedError?.reason,
     nestedError?.status,
     responseError?.code,
+    responseError?.errorCode,
+    responseError?.error_code,
     responseError?.type,
+    responseError?.reason,
+    responseError?.status,
+    response?.error,
   ];
   const codes: string[] = [];
   for (const candidate of candidates) {
@@ -565,14 +595,28 @@ function extractMessage(node: unknown): string {
   return String(node);
 }
 
+function extractNestedStructuredMessages(record: Record<string, unknown>): string[] {
+  const messages: string[] = [];
+  if (typeof record.error === "string") {
+    messages.push(record.error);
+  } else {
+    const nestedError = asRecord(record.error);
+    if (nestedError !== null && typeof nestedError.message === "string") messages.push(nestedError.message);
+  }
+  const response = asRecord(record.response);
+  if (typeof response?.error === "string") {
+    messages.push(response.error);
+  } else {
+    const responseError = asRecord(response?.error);
+    if (responseError !== null && typeof responseError.message === "string") messages.push(responseError.message);
+  }
+  return messages;
+}
+
 function extractStructuredMessages(record: Record<string, unknown>): string[] {
   const messages: string[] = [];
   if (typeof record.message === "string") messages.push(record.message);
-  const nestedError = asRecord(record.error);
-  if (nestedError !== null && typeof nestedError.message === "string") messages.push(nestedError.message);
-  const response = asRecord(record.response);
-  const responseError = asRecord(response?.error);
-  if (responseError !== null && typeof responseError.message === "string") messages.push(responseError.message);
+  messages.push(...extractNestedStructuredMessages(record));
   return messages;
 }
 
@@ -580,7 +624,8 @@ function extractStructuredMessages(record: Record<string, unknown>): string[] {
  * True only when the helper failed for explicit pool exhaustion, billing, or
  * rate limiting. Authentication, authorization, and tool-permission failures
  * are always terminal (never retried on another pool). Fails closed when the
- * cause chain, message length, or embedded JSON scan is truncated.
+ * cause chain, message length, embedded JSON count, or per-node text scans
+ * exceed their bounds.
  */
 export function isSummarizerQuotaFailure(error: unknown): boolean {
   const { nodes, truncated } = collectErrorChain(error);
@@ -589,25 +634,35 @@ export function isSummarizerQuotaFailure(error: unknown): boolean {
   if (truncated) return false;
   const inspected: Array<{
     node: unknown;
-    remainingText: string;
     structured: unknown[];
-    embeddedMessages: string[];
+    textsToMatch: string[];
   }> = [];
   for (const node of nodes) {
-    const message = extractMessage(node);
-    if (message.length > MAX_CLASSIFY_MESSAGE_CHARS) return false;
     const nodeRecord = asRecord(node);
-    const nodeMessages = nodeRecord === null ? [] : extractStructuredMessages(nodeRecord);
-    const extracted = extractEmbeddedJsonObjects(message);
-    if (extracted.truncated) return false;
-    const embeddedMessages = [...nodeMessages, ...extracted.objects.flatMap(extractStructuredMessages)];
-    if (embeddedMessages.some((msg) => msg.length > MAX_CLASSIFY_MESSAGE_CHARS)) return false;
-    inspected.push({
-      node,
-      remainingText: extracted.remainingText,
-      structured: [node, ...extracted.objects],
-      embeddedMessages,
-    });
+    const pendingTexts: string[] = [
+      extractMessage(node),
+      ...(nodeRecord === null ? [] : extractNestedStructuredMessages(nodeRecord)),
+    ];
+    const structured: unknown[] = [node];
+    const textsToMatch: string[] = [];
+    let parsedCount = 0;
+    let scannedCount = 0;
+    while (pendingTexts.length > 0) {
+      if (scannedCount >= MAX_TEXT_SCANS_PER_NODE) return false;
+      const text = pendingTexts.shift();
+      if (text === undefined) break;
+      scannedCount += 1;
+      if (text.length > MAX_CLASSIFY_MESSAGE_CHARS) return false;
+      const extracted = extractEmbeddedJsonObjects(text, MAX_EMBEDDED_JSON_OBJECTS - parsedCount);
+      if (extracted.truncated) return false;
+      parsedCount += extracted.objects.length;
+      textsToMatch.push(extracted.remainingText);
+      for (const obj of extracted.objects) {
+        structured.push(obj);
+        pendingTexts.push(...extractStructuredMessages(obj));
+      }
+    }
+    inspected.push({ node, structured, textsToMatch });
   }
   // Pass 1: terminal errors anywhere in the cause chain or embedded JSON always win.
   for (const entry of inspected) {
@@ -616,8 +671,7 @@ export function isSummarizerQuotaFailure(error: unknown): boolean {
       if (extractStatuses(item).some((status) => status === 401 || status === 403)) return false;
       if (extractCodes(item).some((code) => TERMINAL_ERROR_CODES.has(code))) return false;
     }
-    if (AUTH_OR_PERMISSION_RE.test(entry.remainingText)) return false;
-    if (entry.embeddedMessages.some((msg) => AUTH_OR_PERMISSION_RE.test(msg))) return false;
+    if (entry.textsToMatch.some((text) => AUTH_OR_PERMISSION_RE.test(text))) return false;
   }
   // Pass 2: explicit quota/billing/rate-limit status, code, or exhaustion phrase.
   for (const entry of inspected) {
@@ -625,8 +679,7 @@ export function isSummarizerQuotaFailure(error: unknown): boolean {
       if (extractStatuses(item).some((status) => status === 429 || status === 402)) return true;
       if (extractCodes(item).some((code) => QUOTA_ERROR_CODES.has(code))) return true;
     }
-    if (QUOTA_FAILURE_RE.test(entry.remainingText)) return true;
-    if (entry.embeddedMessages.some((msg) => QUOTA_FAILURE_RE.test(msg))) return true;
+    if (entry.textsToMatch.some((text) => QUOTA_FAILURE_RE.test(text))) return true;
   }
   return false;
 }
