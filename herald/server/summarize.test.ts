@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import type { PaseoAgentHandle } from "@getpaseo/client";
 import type { PaseoApi } from "./host-types";
 
-import { DEFAULT_SUMMARY_PROMPT } from "../shared/herald";
+import {
+  DEFAULT_CONFIG,
+  DEFAULT_SUMMARIZER_FALLBACKS,
+  DEFAULT_SUMMARY_PROMPT,
+  HeraldConfigSchema,
+} from "../shared/herald";
 import {
   HELPER_TITLE,
   buildPrompt,
@@ -140,9 +145,21 @@ function fakePaseo(finish: unknown): { paseo: PaseoApi; create: ReturnType<typeo
   return { paseo, create, helper: { handle, archive, respondToPermission } };
 }
 
+describe("DEFAULT_SUMMARIZER_FALLBACKS", () => {
+  it("defaults to an empty opt-in list and preserves configured fallbacks", () => {
+    expect(DEFAULT_SUMMARIZER_FALLBACKS).toEqual([]);
+    expect(DEFAULT_CONFIG.summarizer.fallbackProviders).toEqual([]);
+    expect(HeraldConfigSchema.parse({}).summarizer.fallbackProviders).toEqual([]);
+    const configured = ["codex/gpt-5.1-codex-mini", "antigravity/gemini-3-flash"];
+    expect(
+      HeraldConfigSchema.parse({ summarizer: { fallbackProviders: configured } }).summarizer.fallbackProviders,
+    ).toEqual(configured);
+  });
+});
+
 describe("summarizerProviderChain", () => {
-  it("deduplicates the primary and fallbacks", () => {
-    expect(summarizerProviderChain("a/m", ["b/m", "a/m", "c/m"])).toEqual(["a/m", "b/m", "c/m"]);
+  it("trims whitespace, drops blanks, and deduplicates preserving order", () => {
+    expect(summarizerProviderChain(" a/m ", ["", "  ", "b/m", "a/m", " c/m ", "b/m"])).toEqual(["a/m", "b/m", "c/m"]);
   });
 });
 
@@ -150,7 +167,11 @@ describe("isSummarizerQuotaFailure", () => {
   it("matches billing and quota messages", () => {
     expect(isSummarizerQuotaFailure(new Error("You've hit your weekly limit"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("out of usage credits"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error("Add a payment method to continue"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error("spend cap reached"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error("rate limit exceeded"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("The summary agent tried to use a tool."))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error("The summary agent ended with status timeout."))).toBe(false);
   });
 });
 
@@ -160,11 +181,13 @@ describe("summarize", () => {
       { status: "error" as const, final: null, error: "You've hit your weekly limit", lastMessage: null },
       { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"Backup worked."}' },
     ];
+    const archives: Array<ReturnType<typeof vi.fn>> = [];
     let call = 0;
-    const create = vi.fn(async () => {
+    const create = vi.fn(async (_options: { config: { provider: string } }) => {
       const finish = finishes[call] ?? finishes[finishes.length - 1]!;
       call += 1;
       const archive = vi.fn(async () => ({ archivedAt: "now" }));
+      archives.push(archive);
       return {
         id: `h${call}`,
         waitForFinish: vi.fn(async () => finish),
@@ -173,20 +196,99 @@ describe("summarize", () => {
       };
     });
     const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
-    const summary = await summarize(request, {
-      paseo,
-      provider: "claude/claude-haiku-4-5",
-      fallbackProviders: ["cursor/composer-2.5"],
-      timeoutMs: 1000,
+    const seenHelpers: string[] = [];
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const summary = await summarize(request, {
+        paseo,
+        provider: "claude/claude-haiku-4-5",
+        fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+        timeoutMs: 1000,
+        onHelperCreated: (id) => seenHelpers.push(id),
+      });
+      expect(summary).toEqual({ text: "Backup worked.", model: "codex/gpt-5.1-codex-mini" });
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(create.mock.calls[0]?.[0]?.config.provider).toBe("claude/claude-haiku-4-5");
+      expect(create.mock.calls[1]?.[0]?.config.provider).toBe("codex/gpt-5.1-codex-mini");
+      expect(seenHelpers).toEqual(["h1", "h2"]);
+      expect(archives[0]).toHaveBeenCalled();
+      expect(archives[1]).not.toHaveBeenCalled();
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it("does not retry on quota failure when fallbackProviders is empty or defaulted", async () => {
+    const { paseo, create } = fakePaseo({
+      status: "error",
+      final: null,
+      error: "You've hit your weekly limit",
+      lastMessage: null,
     });
-    expect(summary).toEqual({ text: "Backup worked.", model: "cursor/composer-2.5" });
-    expect(create).toHaveBeenCalledTimes(2);
-    expect((create.mock.calls[0]?.[0] as { config: { provider: string } }).config.provider).toBe(
-      "claude/claude-haiku-4-5",
-    );
-    expect((create.mock.calls[1]?.[0] as { config: { provider: string } }).config.provider).toBe(
-      "cursor/composer-2.5",
-    );
+    await expect(
+      summarize(request, {
+        paseo,
+        provider: "claude/claude-haiku-4-5",
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow("weekly limit");
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not try configured fallbacks on non-quota failures", async () => {
+    const { paseo, create } = fakePaseo({
+      status: "timeout",
+      final: null,
+      error: null,
+      lastMessage: null,
+    });
+    await expect(
+      summarize(request, {
+        paseo,
+        provider: "claude/claude-haiku-4-5",
+        fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow("status timeout");
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("walks multiple configured fallbacks after quota and billing failures", async () => {
+    const finishes = [
+      { status: "error" as const, final: null, error: "You've hit your weekly limit", lastMessage: null },
+      { status: "error" as const, final: null, error: "Add a payment method to continue", lastMessage: null },
+      { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"Third pool worked."}' },
+    ];
+    let call = 0;
+    const create = vi.fn(async (_options: { config: { provider: string } }) => {
+      const finish = finishes[call] ?? finishes[finishes.length - 1]!;
+      call += 1;
+      return {
+        id: `h${call}`,
+        waitForFinish: vi.fn(async () => finish),
+        archive: vi.fn(async () => ({ archivedAt: "now" })),
+        respondToPermission: vi.fn(async () => {}),
+      };
+    });
+    const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const summary = await summarize(request, {
+        paseo,
+        provider: "claude/claude-haiku-4-5",
+        fallbackProviders: ["codex/gpt-5.1-codex-mini", "antigravity/gemini-3-flash"],
+        timeoutMs: 1000,
+      });
+      expect(summary).toEqual({ text: "Third pool worked.", model: "antigravity/gemini-3-flash" });
+      expect(create).toHaveBeenCalledTimes(3);
+      expect(create.mock.calls.map((c) => c[0].config.provider)).toEqual([
+        "claude/claude-haiku-4-5",
+        "codex/gpt-5.1-codex-mini",
+        "antigravity/gemini-3-flash",
+      ]);
+    } finally {
+      logged.mockRestore();
+    }
   });
 
   it("creates a delegated, auto-archived helper and returns its sentence", async () => {

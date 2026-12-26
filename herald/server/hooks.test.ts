@@ -11,7 +11,13 @@ import type { AgentPermissionRequest, AgentTimelineItem } from "./host-types";
 import { DEFAULT_CONFIG, DEFAULT_SUMMARY_PROMPT, type AttentionEntry, type HeraldConfig } from "../shared/herald";
 import { registerHooks, type HookDeps } from "./hooks";
 import { AttentionStore } from "./store";
-import { HELPER_TITLE, type Summary, type SummaryRequest, type SummarizerDeps } from "./summarize";
+import {
+  HELPER_TITLE,
+  summarize as realSummarize,
+  type Summary,
+  type SummaryRequest,
+  type SummarizerDeps,
+} from "./summarize";
 
 type Handler<Name extends keyof PluginHookEvents> = (
   event: PluginHookEvents[Name],
@@ -32,14 +38,14 @@ type Emitted<Name extends keyof PluginHookEvents> = Name extends "agent.turn.aft
  * did: the `timeline` a test writes on the event is what the daemon's timeline
  * holds for that turn, and the hooks have to read it back with `readTurn`.
  */
-function fakeServer(): {
+function fakeServer(paseo: PaseoApi = {} as PaseoApi): {
   server: PluginLifecycleRegistration;
   emit: <Name extends keyof PluginHookEvents>(name: Name, event: Emitted<Name>) => Promise<void>;
   turns: Map<string | null, AgentTimelineItem[]>;
 } {
   const handlers: Handlers = {};
   const turns = new Map<string | null, AgentTimelineItem[]>();
-  const context = { paseo: {} as PaseoApi, signal: new AbortController().signal };
+  const context = { paseo, signal: new AbortController().signal };
   const server = {
     addHook(name: keyof PluginHookEvents, handler: Handler<keyof PluginHookEvents>) {
       (handlers as Record<string, unknown>)[name] = handler;
@@ -102,12 +108,14 @@ function setup(
   overrides: Partial<Omit<HookDeps, "summarize" | "isRunning">> & {
     summarize?: SummarizeMock;
     isRunning?: RunningMock;
+    paseo?: PaseoApi;
   } = {},
   config: HeraldConfig = DEFAULT_CONFIG,
 ) {
+  const { paseo, ...hookOverrides } = overrides;
   const store = new AttentionStore(null);
   const summarize: SummarizeMock =
-    overrides.summarize ??
+    hookOverrides.summarize ??
     vi.fn(async (_request: SummaryRequest, _deps: SummarizerDeps): Promise<Summary> => ({
       text: "Login fix asks which database to use: Postgres or SQLite.",
       model: "claude/claude-haiku-4-5",
@@ -115,7 +123,7 @@ function setup(
   const publish = vi.fn(
     async (_paseo: PaseoApi, _entry: AttentionEntry, _options?: { superseded?: boolean }) => {},
   );
-  const { server, emit, turns } = fakeServer();
+  const { server, emit, turns } = fakeServer(paseo);
   const cleanup = registerHooks(server, {
     store,
     readConfig: async () => config,
@@ -124,7 +132,7 @@ function setup(
     // Not running unless a test says so, so the existing ones are unaffected.
     isRunning: async () => false,
     publish,
-    ...overrides,
+    ...hookOverrides,
     summarize,
   });
   return { store, summarize, publish, emit, cleanup };
@@ -629,6 +637,55 @@ describe("registerHooks", () => {
     await emit("agent.turn.after", { agent: { ...agent, id: "a3" }, turnId: "t1", outcome: { kind: "completed" }, timeline });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(peak).toBe(1);
+  });
+
+  it("publishes a ready card when a configured fallback succeeds after a primary quota error", async () => {
+    const finishes = [
+      { status: "error" as const, final: null, error: "You've hit your weekly limit", lastMessage: null },
+      { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"Login fix is ready via backup."}' },
+    ];
+    let call = 0;
+    const create = vi.fn(async (_options: { config: { provider: string } }) => {
+      const finish = finishes[call] ?? finishes[finishes.length - 1]!;
+      call += 1;
+      return {
+        id: `h${call}`,
+        waitForFinish: vi.fn(async () => finish),
+        archive: vi.fn(async () => ({ archivedAt: "now" })),
+        respondToPermission: vi.fn(async () => {}),
+      };
+    });
+    const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+    const liveHelpers = new Set<string>();
+    const config: HeraldConfig = {
+      ...DEFAULT_CONFIG,
+      summarizer: {
+        ...DEFAULT_CONFIG.summarizer,
+        provider: "claude/claude-haiku-4-5",
+        fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+      },
+      cleanup: { deleteHelpers: false },
+    };
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { store, publish, emit } = setup(
+        { paseo, liveHelpers, summarize: vi.fn(realSummarize) },
+        config,
+      );
+      await emit("agent.turn.after", { agent, turnId: "t1", outcome: { kind: "completed" }, timeline });
+      await settle();
+      const expected = {
+        status: "ready",
+        text: "Login fix is ready via backup.",
+        model: "codex/gpt-5.1-codex-mini",
+      };
+      expect(store.get("a1")?.summary).toEqual(expected);
+      expect(publish.mock.calls.map((c) => c[1].summary.status)).toEqual(["pending", "ready"]);
+      expect(publish.mock.calls[1]?.[1].summary).toEqual(expected);
+      expect([...liveHelpers]).toEqual(["h1", "h2"]);
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });
 

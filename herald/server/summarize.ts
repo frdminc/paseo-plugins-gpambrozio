@@ -13,7 +13,12 @@
  * deletes it outright when the config asks — see `server/cleanup.ts`.
  */
 import type { PaseoApi } from "./host-types";
-import { DEFAULT_SUMMARY_PROMPT, type AttentionReason, type PromptPlaceholder } from "../shared/herald";
+import {
+  DEFAULT_SUMMARIZER_FALLBACKS,
+  DEFAULT_SUMMARY_PROMPT,
+  type AttentionReason,
+  type PromptPlaceholder,
+} from "../shared/herald";
 import { stripRefLines } from "../shared/ref-lines";
 import { HELPER_LABELS, deleteAgent } from "./cleanup";
 import { displayName, firstWords, plainText } from "./timeline";
@@ -298,7 +303,7 @@ async function summarizeWithProvider(
 }
 
 export async function summarize(request: SummaryRequest, deps: SummarizerDeps): Promise<Summary> {
-  const chain = summarizerProviderChain(deps.provider, deps.fallbackProviders ?? []);
+  const chain = summarizerProviderChain(deps.provider, deps.fallbackProviders ?? DEFAULT_SUMMARIZER_FALLBACKS);
   let lastError: unknown;
   for (let index = 0; index < chain.length; index++) {
     const provider = chain[index] ?? deps.provider;

@@ -190,11 +190,11 @@ export const DEFAULT_SUMMARY_PROMPT = [
   'Reply with exactly one JSON object shaped like {"speech": "..."} — the key must be "speech", no code fences, nothing before or after it.',
 ].join("\n");
 
-/** Non-subscription pools tried when the primary summarizer hits quota or billing. */
-export const DEFAULT_SUMMARIZER_FALLBACKS = [
-  "cursor/composer-2.5",
-  "grok/grok-4.7",
-] as const;
+/**
+ * Ordered alternate `provider/model` pools tried when the primary hits quota or billing.
+ * Empty by default so operators opt in to pools configured on their daemon.
+ */
+export const DEFAULT_SUMMARIZER_FALLBACKS: readonly string[] = [];
 
 export const DEFAULT_SUMMARIZER = {
   /** `provider/model`, the format the Paseo SDK takes. */
@@ -281,7 +281,7 @@ export const HeraldConfigSchema = z.object({
 export type HeraldConfig = z.infer<typeof HeraldConfigSchema>;
 
 export const DEFAULT_CONFIG: HeraldConfig = {
-  summarizer: { ...DEFAULT_SUMMARIZER },
+  summarizer: { ...DEFAULT_SUMMARIZER, fallbackProviders: [...DEFAULT_SUMMARIZER.fallbackProviders] },
   announce: { ...DEFAULT_ANNOUNCE },
   subagents: { ...DEFAULT_SUBAGENTS },
   cleanup: { ...DEFAULT_CLEANUP },
