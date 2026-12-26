@@ -16,11 +16,30 @@ function configPath(): string {
   return dataPath("config.json");
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function formatBoundedIssue(error: {
+  issues?: ReadonlyArray<{ path?: ReadonlyArray<PropertyKey>; message?: string }>;
+}): string {
+  const first = error.issues?.[0];
+  const pathText = first?.path && first.path.length > 0 ? first.path.map(String).join(".") : "config";
+  const raw = `${pathText}: ${first?.message ?? "invalid value"}`;
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f]+/g, "")
+    .replace(/ {2,}/g, " ")
+    .trim();
+  return cleaned.length <= 160 ? cleaned : `${cleaned.slice(0, 159)}…`;
+}
+
 /**
- * A missing file is the normal first run and yields the defaults. A file that
- * does not parse is reported and *also* yields the defaults: a hook that threw
- * here would silently stop announcing, which is worse than announcing with the
- * default model until the file is fixed.
+ * A missing file is the normal first run and yields the defaults. When only
+ * `summarizer.fallbackProviders` is invalid on disk, it is disabled (`[]`) so
+ * the operator's saved primary model and announcement settings stay intact.
+ * Other invalid files are reported (bounded) and fall back to defaults so a
+ * hook never throws and silently stops announcing.
  */
 export async function readHeraldConfig(): Promise<HeraldConfig> {
   let raw: string;
@@ -34,12 +53,27 @@ export async function readHeraldConfig(): Promise<HeraldConfig> {
   try {
     json = JSON.parse(raw);
   } catch (error) {
-    console.error(`[herald] ${configPath()} is not JSON, using defaults:`, error);
+    const detail = formatBoundedIssue({
+      issues: [{ path: ["json"], message: error instanceof Error ? error.message : String(error) }],
+    });
+    console.error(`[herald] ${configPath()} is not JSON, using defaults (${detail})`);
     return structuredClone(DEFAULT_CONFIG);
   }
   const parsed = HeraldConfigSchema.safeParse(json);
   if (!parsed.success) {
-    console.error(`[herald] ${configPath()} is invalid, using defaults: ${parsed.error.message}`);
+    if (isRecord(json) && isRecord(json.summarizer) && "fallbackProviders" in json.summarizer) {
+      const recovered = HeraldConfigSchema.safeParse({
+        ...json,
+        summarizer: { ...json.summarizer, fallbackProviders: [] },
+      });
+      if (recovered.success) {
+        console.warn(
+          `[herald] ignoring invalid summarizer.fallbackProviders in ${configPath()}; keeping other saved settings (${formatBoundedIssue(parsed.error)})`,
+        );
+        return recovered.data;
+      }
+    }
+    console.error(`[herald] ${configPath()} is invalid, using defaults (${formatBoundedIssue(parsed.error)})`);
     return structuredClone(DEFAULT_CONFIG);
   }
   return parsed.data;

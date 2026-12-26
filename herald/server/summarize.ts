@@ -16,6 +16,8 @@ import type { PaseoApi } from "./host-types";
 import {
   DEFAULT_SUMMARIZER_FALLBACKS,
   DEFAULT_SUMMARY_PROMPT,
+  MAX_SUMMARIZER_FALLBACKS,
+  normalizeProviderModel,
   type AttentionReason,
   type PromptPlaceholder,
 } from "../shared/herald";
@@ -218,26 +220,209 @@ interface RetirableHelper {
  * fails. `archive` is true only where the daemon has not already done it:
  * `autoArchive` fires on a finished turn and on nothing else.
  */
-/** De-duplicated provider chain: primary first, then configured fallbacks. */
+class TerminalSummarizerError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = "TerminalSummarizerError";
+  }
+}
+
+/** Single-line, control-character-free diagnostic text bounded to `maxChars`. */
+export function sanitizeDiagnostic(value: string, maxChars = 120): string {
+  const collapsed = value
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f]+/g, "")
+    .replace(/ {2,}/g, " ")
+    .trim();
+  if (maxChars <= 0) return "";
+  if (collapsed.length <= maxChars) return collapsed;
+  return `${collapsed.slice(0, maxChars - 1)}…`;
+}
+
+/**
+ * Validated, de-duplicated provider chain: primary first (strictly validated;
+ * never silently dropped), then up to `MAX_SUMMARIZER_FALLBACKS` valid fallbacks.
+ */
 export function summarizerProviderChain(primary: string, fallbacks: readonly string[] = []): string[] {
-  const chain: string[] = [];
-  const seen = new Set<string>();
-  for (const candidate of [primary, ...fallbacks]) {
-    const trimmed = candidate.trim();
-    if (trimmed === "" || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    chain.push(trimmed);
+  const normalizedPrimary = normalizeProviderModel(primary);
+  if (normalizedPrimary === null) {
+    throw new TerminalSummarizerError('Invalid primary summary model; expected "provider/model" format.');
+  }
+  const chain: string[] = [normalizedPrimary];
+  const seen = new Set<string>([normalizedPrimary]);
+  for (const candidate of fallbacks) {
+    if (chain.length >= 1 + MAX_SUMMARIZER_FALLBACKS) break;
+    const normalized = normalizeProviderModel(candidate);
+    if (normalized === null || seen.has(normalized)) continue;
+    seen.add(normalized);
+    chain.push(normalized);
   }
   return chain;
 }
 
-const QUOTA_FAILURE_RE =
-  /weekly limit|usage credit|out of .*credit|payment method|quota|rate limit|billing|spend cap|insufficient/i;
+const TERMINAL_ERROR_CODES = new Set([
+  "authentication_error",
+  "unauthorized",
+  "unauthenticated",
+  "invalid_api_key",
+  "invalid_auth",
+  "auth_error",
+  "forbidden",
+  "permission_denied",
+  "access_denied",
+  "insufficient_permissions",
+  "insufficient_scope",
+  "tool_permission_denied",
+  "401",
+  "403",
+]);
 
-/** True when the helper failed for pool exhaustion rather than a logic or timeout fault. */
+const QUOTA_ERROR_CODES = new Set([
+  "rate_limit_error",
+  "rate_limit_exceeded",
+  "rate_limited",
+  "too_many_requests",
+  "insufficient_quota",
+  "quota_exceeded",
+  "resource_exhausted",
+  "billing_hard_limit_reached",
+  "billing_not_active",
+  "credit_balance_too_low",
+  "payment_required",
+  "spend_limit_reached",
+  "usage_limit_exceeded",
+  "over_quota",
+  "429",
+  "402",
+]);
+
+const AUTH_OR_PERMISSION_RE = new RegExp(
+  [
+    String.raw`\b(?:http\s*|status(?:\s+code)?\s*[:=]?\s*)?(?:401|403)\b`,
+    String.raw`\bunauthorized\b|\bunauthenticated\b|\bforbidden\b`,
+    String.raw`\bpermission(?:s)?\s+denied\b|\baccess\s+denied\b|\bpermission_denied\b`,
+    String.raw`\binsufficient\s+(?:permissions?|privileges?|scopes?|roles?|access)\b`,
+    String.raw`\b(?:invalid|missing|expired|revoked)\s+(?:api[\s_-]?key|token|credentials?|auth(?:entication)?)\b`,
+    String.raw`\bapi[\s_-]?key\s+(?:is\s+)?(?:invalid|expired|revoked|missing)\b`,
+    String.raw`\b(?:authentication|authorization)\s+(?:failed|error|required)\b`,
+    String.raw`\bnot\s+(?:authorized|permitted)\b|\bfailed\s+to\s+authenticate\b`,
+    String.raw`\btried\s+to\s+use\s+a\s+tool\b`,
+  ].join("|"),
+  "i",
+);
+
+const QUOTA_FAILURE_RE = new RegExp(
+  [
+    String.raw`\b429\s+too\s+many\s+requests\b|\b(?:http|status(?:\s+code)?|error|code)\s*[:=]?\s*429\b|\btoo\s+many\s+requests\b`,
+    String.raw`\bresource[\s_-]?exhausted\b`,
+    String.raw`\brate[\s_-]?limit(?:ed|s|\s+exceeded|\s+reached)?\b`,
+    String.raw`\b(?:weekly|daily|monthly|hourly|usage|spend|spending|credit)\s+limit(?:\s+(?:reached|exceeded|hit))?\b`,
+    String.raw`\b(?:hit|reached|exceeded)\s+(?:your\s+|the\s+)?(?:weekly|daily|monthly|hourly|usage|spend|spending|rate)\s+limit\b`,
+    String.raw`\bspend[\s_-]?cap(?:\s+(?:reached|exceeded|hit))?\b`,
+    String.raw`\b(?:quota\s+(?:exceeded|exhausted|depleted|reached|limit)|exceeded\s+(?:your\s+)?(?:current\s+)?quota|over[\s_-]?quota|out\s+of\s+quota|insufficient[\s_-]?quota)\b`,
+    String.raw`\bout\s+of\s+(?:usage\s+)?credits?\b|\binsufficient\s+(?:credits?|funds?|balance)\b`,
+    String.raw`\bcredit\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|empty|zero)\b|\bno\s+(?:remaining\s+)?(?:usage\s+)?credits?\b`,
+    String.raw`\badd\s+a\s+payment\s+method\b|\bpayment\s+required\b|\b(?:http|status(?:\s+code)?|error|code)\s*[:=]?\s*402\b`,
+    String.raw`\bbilling\s+(?:hard\s+)?limit(?:\s+(?:reached|exceeded))?\b|\bbilling\s+(?:not\s+active|inactive|disabled|suspended|past\s+due|required)\b`,
+    String.raw`\baccount\s+(?:is\s+)?(?:out\s+of\s+credits?|over\s+budget|suspended\s+for\s+billing)\b`,
+  ].join("|"),
+  "i",
+);
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function collectErrorChain(error: unknown): unknown[] {
+  const nodes: unknown[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current !== undefined && current !== null; depth++) {
+    if (typeof current === "object") {
+      if (seen.has(current)) break;
+      seen.add(current);
+    }
+    nodes.push(current);
+    current = asRecord(current)?.cause;
+  }
+  return nodes;
+}
+
+function extractStatuses(node: unknown): number[] {
+  const record = asRecord(node);
+  if (record === null) return [];
+  const response = asRecord(record.response);
+  const nestedError = asRecord(record.error);
+  const candidates = [
+    record.status,
+    record.statusCode,
+    record.httpStatus,
+    response?.status,
+    response?.statusCode,
+    nestedError?.status,
+    nestedError?.statusCode,
+  ];
+  const statuses: number[] = [];
+  for (const candidate of candidates) {
+    if (typeof candidate === "number" && Number.isFinite(candidate)) statuses.push(candidate);
+  }
+  return statuses;
+}
+
+function extractCodes(node: unknown): string[] {
+  const record = asRecord(node);
+  if (record === null) return [];
+  const nestedError = asRecord(record.error);
+  const candidates = [
+    record.code,
+    record.errorCode,
+    record.type,
+    record.reason,
+    nestedError?.code,
+    nestedError?.type,
+    nestedError?.status,
+  ];
+  const codes: string[] = [];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string") {
+      const normalized = candidate.trim().toLowerCase();
+      if (normalized !== "") codes.push(normalized);
+    }
+  }
+  return codes;
+}
+
+function extractMessage(node: unknown): string {
+  if (node instanceof Error) return node.message;
+  if (typeof node === "string") return node;
+  const record = asRecord(node);
+  if (record !== null && typeof record.message === "string") return record.message;
+  return String(node);
+}
+
+/**
+ * True only when the helper failed for explicit pool exhaustion, billing, or
+ * rate limiting. Authentication, authorization, and tool-permission failures
+ * are always terminal (never retried on another pool).
+ */
 export function isSummarizerQuotaFailure(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return QUOTA_FAILURE_RE.test(message);
+  const nodes = collectErrorChain(error);
+  // Pass 1: terminal errors anywhere in the cause chain always win.
+  for (const node of nodes) {
+    if (node instanceof TerminalSummarizerError) return false;
+    if (extractStatuses(node).some((status) => status === 401 || status === 403)) return false;
+    if (extractCodes(node).some((code) => TERMINAL_ERROR_CODES.has(code))) return false;
+    if (AUTH_OR_PERMISSION_RE.test(extractMessage(node))) return false;
+  }
+  // Pass 2: explicit quota/billing/rate-limit status, code, or exhaustion phrase.
+  for (const node of nodes) {
+    if (extractStatuses(node).some((status) => status === 429 || status === 402)) return true;
+    if (extractCodes(node).some((code) => QUOTA_ERROR_CODES.has(code))) return true;
+    if (QUOTA_FAILURE_RE.test(extractMessage(node))) return true;
+  }
+  return false;
 }
 
 async function retire(helper: RetirableHelper, deps: SummarizerDeps, archive: boolean): Promise<void> {
@@ -258,7 +443,7 @@ async function summarizeWithProvider(
   provider: string,
 ): Promise<Summary> {
   if (request.agent.workspaceId === null) {
-    throw new Error("The agent has no workspace, so there is nowhere to place a summary helper.");
+    throw new TerminalSummarizerError("The agent has no workspace, so there is nowhere to place a summary helper.");
   }
   const workspace = deps.paseo.workspaces.ref(request.agent.workspaceId);
   const helper = await workspace.agents.create({
@@ -270,22 +455,29 @@ async function summarizeWithProvider(
     prompt: buildPrompt(request, deps.prompt),
     labels: HELPER_LABELS,
   });
-  deps.onHelperCreated?.(helper.id);
   try {
+    deps.onHelperCreated?.(helper.id);
     const result = await helper.waitForFinish(deps.timeoutMs);
     if (result.status === "permission") {
       // The prompt forbids tools; a helper that asks anyway is answered so it
       // does not sit in the subagent track waiting forever, then given up on.
       const pending = result.final?.pendingPermissions ?? [];
-      await Promise.all(
-        pending.map((request) =>
-          helper.respondToPermission({
-            requestId: request.id,
-            response: { behavior: "deny", message: "Herald summaries must not use tools.", interrupt: true },
-          }),
-        ),
-      );
-      throw new Error("The summary agent tried to use a tool.");
+      try {
+        await Promise.all(
+          pending.map((request) =>
+            helper.respondToPermission({
+              requestId: request.id,
+              response: { behavior: "deny", message: "Herald summaries must not use tools.", interrupt: true },
+            }),
+          ),
+        );
+      } catch (denyError) {
+        throw new TerminalSummarizerError(
+          denyError instanceof Error ? denyError.message : String(denyError),
+          denyError,
+        );
+      }
+      throw new TerminalSummarizerError("The summary agent tried to use a tool.");
     }
     if (result.status !== "idle") {
       throw new Error(result.error ?? `The summary agent ended with status ${result.status}.`);
@@ -306,17 +498,19 @@ export async function summarize(request: SummaryRequest, deps: SummarizerDeps): 
   const chain = summarizerProviderChain(deps.provider, deps.fallbackProviders ?? DEFAULT_SUMMARIZER_FALLBACKS);
   let lastError: unknown;
   for (let index = 0; index < chain.length; index++) {
-    const provider = chain[index] ?? deps.provider;
+    const provider = chain[index];
+    if (provider === undefined) break;
     try {
       return await summarizeWithProvider(request, deps, provider);
     } catch (error) {
       lastError = error;
-      const hasNext = index < chain.length - 1;
-      if (!hasNext || !isSummarizerQuotaFailure(error)) {
+      const nextProvider = chain[index + 1];
+      if (nextProvider === undefined || !isSummarizerQuotaFailure(error)) {
         throw error;
       }
-      console.error(
-        `[herald] summary on ${provider} hit quota or billing (${error instanceof Error ? error.message : error}); trying ${chain[index + 1]}`,
+      const detail = sanitizeDiagnostic(error instanceof Error ? error.message : String(error), 120);
+      console.warn(
+        `[herald] summary on ${sanitizeDiagnostic(provider, 80)} hit quota or billing (${detail}); trying ${sanitizeDiagnostic(nextProvider, 80)}`,
       );
     }
   }

@@ -666,7 +666,7 @@ describe("registerHooks", () => {
       },
       cleanup: { deleteHelpers: false },
     };
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const { store, publish, emit } = setup(
         { paseo, liveHelpers, summarize: vi.fn(realSummarize) },
@@ -683,7 +683,88 @@ describe("registerHooks", () => {
       expect(publish.mock.calls.map((c) => c[1].summary.status)).toEqual(["pending", "ready"]);
       expect(publish.mock.calls[1]?.[1].summary).toEqual(expected);
       expect([...liveHelpers]).toEqual(["h1", "h2"]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
     } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("publishes a failed card without retrying on a 403 insufficient permissions error", async () => {
+    const create = vi.fn(async (_options: { config: { provider: string } }) => ({
+      id: "h1",
+      waitForFinish: vi.fn(async () => ({
+        status: "error" as const,
+        final: null,
+        error: "403 Forbidden: Insufficient permissions for this API key",
+        lastMessage: null,
+      })),
+      archive: vi.fn(async () => ({ archivedAt: "now" })),
+      respondToPermission: vi.fn(async () => {}),
+    }));
+    const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+    const config: HeraldConfig = {
+      ...DEFAULT_CONFIG,
+      summarizer: {
+        ...DEFAULT_CONFIG.summarizer,
+        provider: "claude/claude-haiku-4-5",
+        fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+      },
+      cleanup: { deleteHelpers: false },
+    };
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { store, publish, emit } = setup({ paseo, summarize: vi.fn(realSummarize) }, config);
+      await emit("agent.turn.after", { agent, turnId: "t1", outcome: { kind: "completed" }, timeline });
+      await settle();
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(store.get("a1")?.summary.status).toBe("failed");
+      expect(publish.mock.calls.map((c) => c[1].summary.status)).toEqual(["pending", "failed"]);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("publishes a failed card with fallback speech when all configured fallbacks are exhausted", async () => {
+    let call = 0;
+    const create = vi.fn(async (_options: { config: { provider: string } }) => {
+      call += 1;
+      return {
+        id: `h${call}`,
+        waitForFinish: vi.fn(async () => ({
+          status: "error" as const,
+          final: null,
+          error: "429 Too Many Requests",
+          lastMessage: null,
+        })),
+        archive: vi.fn(async () => ({ archivedAt: "now" })),
+        respondToPermission: vi.fn(async () => {}),
+      };
+    });
+    const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+    const config: HeraldConfig = {
+      ...DEFAULT_CONFIG,
+      summarizer: {
+        ...DEFAULT_CONFIG.summarizer,
+        provider: "claude/claude-haiku-4-5",
+        fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+      },
+      cleanup: { deleteHelpers: false },
+    };
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { store, publish, emit } = setup({ paseo, summarize: vi.fn(realSummarize) }, config);
+      await emit("agent.turn.after", { agent, turnId: "t1", outcome: { kind: "completed" }, timeline });
+      await settle();
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(store.get("a1")?.summary).toEqual({
+        status: "failed",
+        error: "429 Too Many Requests",
+        fallback: "Login fix finished. I fixed auth.ts and added a test.",
+      });
+      expect(publish.mock.calls.map((c) => c[1].summary.status)).toEqual(["pending", "failed"]);
+    } finally {
+      warnSpy.mockRestore();
       errorSpy.mockRestore();
     }
   });

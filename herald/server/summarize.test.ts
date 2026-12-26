@@ -4,9 +4,12 @@ import type { PaseoApi } from "./host-types";
 
 import {
   DEFAULT_CONFIG,
+  DEFAULT_SUMMARIZER,
   DEFAULT_SUMMARIZER_FALLBACKS,
   DEFAULT_SUMMARY_PROMPT,
   HeraldConfigSchema,
+  MAX_SUMMARIZER_FALLBACKS,
+  normalizeProviderModel,
 } from "../shared/herald";
 import {
   HELPER_TITLE,
@@ -14,6 +17,7 @@ import {
   isSummarizerQuotaFailure,
   parseSummaryText,
   renderPrompt,
+  sanitizeDiagnostic,
   summarizerProviderChain,
   summarize,
   type SummaryRequest,
@@ -155,21 +159,116 @@ describe("DEFAULT_SUMMARIZER_FALLBACKS", () => {
       HeraldConfigSchema.parse({ summarizer: { fallbackProviders: configured } }).summarizer.fallbackProviders,
     ).toEqual(configured);
   });
+
+  it("allocates fresh nested defaults on every parse omitting summarizer", () => {
+    const first = HeraldConfigSchema.parse({});
+    const second = HeraldConfigSchema.parse({});
+    expect(first.summarizer).not.toBe(second.summarizer);
+    expect(first.summarizer.fallbackProviders).not.toBe(second.summarizer.fallbackProviders);
+    first.summarizer.fallbackProviders.push("codex/gpt-5.1-codex-mini");
+    expect(second.summarizer.fallbackProviders).toEqual([]);
+    expect(DEFAULT_SUMMARIZER.fallbackProviders).toEqual([]);
+  });
+
+  it("enforces MAX_SUMMARIZER_FALLBACKS in the config schema", () => {
+    const tooMany = Array.from({ length: MAX_SUMMARIZER_FALLBACKS + 1 }, (_, i) => `codex/m-${i}`);
+    expect(HeraldConfigSchema.safeParse({ summarizer: { fallbackProviders: tooMany } }).success).toBe(false);
+    const exact = tooMany.slice(0, MAX_SUMMARIZER_FALLBACKS);
+    expect(HeraldConfigSchema.safeParse({ summarizer: { fallbackProviders: exact } }).success).toBe(true);
+  });
+});
+
+describe("normalizeProviderModel", () => {
+  it("accepts trimmed provider/model values including slashes in the model id", () => {
+    expect(normalizeProviderModel("claude/claude-haiku-4-5")).toBe("claude/claude-haiku-4-5");
+    expect(normalizeProviderModel("  claude/claude-haiku-4-5  ")).toBe("claude/claude-haiku-4-5");
+    expect(normalizeProviderModel("openrouter/openai/gpt-4o-mini")).toBe("openrouter/openai/gpt-4o-mini");
+  });
+
+  it("rejects empty, whitespace-only, bare-model, and malformed values", () => {
+    for (const bad of [
+      "",
+      "   ",
+      "claude-haiku-4-5",
+      "/model",
+      "provider/",
+      "provider/   ",
+      "provider /model",
+      "provider/ model",
+      "claude\n/haiku",
+      "claude/haiku\n",
+    ]) {
+      expect(normalizeProviderModel(bad)).toBeNull();
+    }
+  });
 });
 
 describe("summarizerProviderChain", () => {
-  it("trims whitespace, drops blanks, and deduplicates preserving order", () => {
-    expect(summarizerProviderChain(" a/m ", ["", "  ", "b/m", "a/m", " c/m ", "b/m"])).toEqual(["a/m", "b/m", "c/m"]);
+  it("preserves model-id slashes, drops invalid fallbacks, deduplicates, and caps length", () => {
+    expect(
+      summarizerProviderChain(" openrouter/openai/gpt-4o-mini ", [
+        "",
+        "   ",
+        "bare-model",
+        "codex/gpt-5.1-codex-mini",
+        "openrouter/openai/gpt-4o-mini",
+        " antigravity/gemini-3-flash ",
+        "codex/gpt-5.1-codex-mini",
+      ]),
+    ).toEqual([
+      "openrouter/openai/gpt-4o-mini",
+      "codex/gpt-5.1-codex-mini",
+      "antigravity/gemini-3-flash",
+    ]);
+
+    const many = Array.from({ length: MAX_SUMMARIZER_FALLBACKS + 4 }, (_, i) => `codex/m-${i}`);
+    const capped = summarizerProviderChain("claude/claude-haiku-4-5", many);
+    expect(capped).toHaveLength(1 + MAX_SUMMARIZER_FALLBACKS);
+    expect(capped[0]).toBe("claude/claude-haiku-4-5");
+    expect(capped[capped.length - 1]).toBe(`codex/m-${MAX_SUMMARIZER_FALLBACKS - 1}`);
+  });
+
+  it("rejects whitespace-only and bare-model primaries even when fallbacks exist", () => {
+    expect(() => summarizerProviderChain("   ", ["codex/gpt-5.1-codex-mini"])).toThrow(/provider\/model/);
+    expect(() => summarizerProviderChain("claude-haiku-4-5", ["codex/gpt-5.1-codex-mini"])).toThrow(/provider\/model/);
+  });
+});
+
+describe("sanitizeDiagnostic", () => {
+  it("strips newlines and control characters and truncates long strings", () => {
+    const cleaned = sanitizeDiagnostic(`first\r\nsecond\t\u0007${"x".repeat(200)}`, 60);
+    expect(cleaned).not.toMatch(/[\r\n\u0000-\u001f\u007f]/);
+    expect(cleaned.length).toBeLessThanOrEqual(60);
+    expect(cleaned.endsWith("…")).toBe(true);
   });
 });
 
 describe("isSummarizerQuotaFailure", () => {
-  it("matches billing and quota messages", () => {
+  it("matches explicit billing, quota, and rate-limit errors", () => {
+    expect(isSummarizerQuotaFailure(new Error("429 Too Many Requests"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error("RESOURCE_EXHAUSTED"))).toBe(true);
+    expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { status: 429 }))).toBe(true);
+    expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { status: 402 }))).toBe(true);
+    expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { code: "insufficient_quota" }))).toBe(true);
+    expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { code: "rate_limit_exceeded" }))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("You've hit your weekly limit"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("out of usage credits"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("Add a payment method to continue"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error("Your credit balance is too low"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("spend cap reached"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("rate limit exceeded"))).toBe(true);
+  });
+
+  it("rejects auth, permission, bare-word, tool, and timeout errors", () => {
+    expect(isSummarizerQuotaFailure(new Error("Insufficient permissions for this API key"))).toBe(false);
+    expect(isSummarizerQuotaFailure(Object.assign(new Error("Forbidden: quota check failed"), { status: 403 }))).toBe(false);
+    expect(isSummarizerQuotaFailure(Object.assign(new Error("Unauthorized: rate limit"), { status: 401 }))).toBe(false);
+    expect(isSummarizerQuotaFailure(Object.assign(new Error("Access denied"), { code: "permission_denied" }))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error("HTTP 403 Forbidden: billing admin required"))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error("Invalid API key"))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error("quota metadata unavailable"))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error("billing page moved"))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error("insufficient context length"))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error("The summary agent tried to use a tool."))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error("The summary agent ended with status timeout."))).toBe(false);
   });
@@ -197,7 +296,7 @@ describe("summarize", () => {
     });
     const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
     const seenHelpers: string[] = [];
-    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logged = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const summary = await summarize(request, {
         paseo,
@@ -213,12 +312,124 @@ describe("summarize", () => {
       expect(seenHelpers).toEqual(["h1", "h2"]);
       expect(archives[0]).toHaveBeenCalled();
       expect(archives[1]).not.toHaveBeenCalled();
+      expect(logged).toHaveBeenCalledTimes(1);
     } finally {
       logged.mockRestore();
     }
   });
 
-  it("does not retry on quota failure when fallbackProviders is empty or defaulted", async () => {
+  it("retries on bare 429 Too Many Requests and RESOURCE_EXHAUSTED errors", async () => {
+    for (const errMessage of ["429 Too Many Requests", "RESOURCE_EXHAUSTED"]) {
+      const finishes = [
+        { status: "error" as const, final: null, error: errMessage, lastMessage: null },
+        { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"Retried ok."}' },
+      ];
+      let call = 0;
+      const create = vi.fn(async (_options: { config: { provider: string } }) => {
+        const finish = finishes[call] ?? finishes[finishes.length - 1]!;
+        call += 1;
+        return {
+          id: `h${call}`,
+          waitForFinish: vi.fn(async () => finish),
+          archive: vi.fn(async () => ({ archivedAt: "now" })),
+          respondToPermission: vi.fn(async () => {}),
+        };
+      });
+      const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+      const logged = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const summary = await summarize(request, {
+          paseo,
+          provider: "claude/claude-haiku-4-5",
+          fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+          timeoutMs: 1000,
+        });
+        expect(summary).toEqual({ text: "Retried ok.", model: "codex/gpt-5.1-codex-mini" });
+        expect(create).toHaveBeenCalledTimes(2);
+      } finally {
+        logged.mockRestore();
+      }
+    }
+  });
+
+  it("does not retry on 403 insufficient permissions errors", async () => {
+    const { paseo, create } = fakePaseo({
+      status: "error",
+      final: null,
+      error: "403 Forbidden: Insufficient permissions for this API key",
+      lastMessage: null,
+    });
+    await expect(
+      summarize(request, {
+        paseo,
+        provider: "claude/claude-haiku-4-5",
+        fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow("Insufficient permissions");
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry when respondToPermission rejects even with a 429 message", async () => {
+    const archive = vi.fn(async () => ({ archivedAt: "now" }));
+    const respondToPermission = vi.fn(async () => {
+      throw new Error("429 Too Many Requests");
+    });
+    const handle = {
+      id: "h1",
+      waitForFinish: vi.fn(async () => ({
+        status: "permission",
+        final: { pendingPermissions: [{ id: "p9" }] },
+        error: null,
+        lastMessage: null,
+      })),
+      archive,
+      respondToPermission,
+    } as unknown as PaseoAgentHandle;
+    const create = vi.fn(async (_options: { config: { provider: string } }) => handle);
+    const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+    await expect(
+      summarize(request, {
+        paseo,
+        provider: "claude/claude-haiku-4-5",
+        fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow("429 Too Many Requests");
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(archive).toHaveBeenCalled();
+  });
+
+  it("fails fast on whitespace-only and bare-model primaries without calling create or throwing undefined", async () => {
+    const { paseo, create } = fakePaseo(null);
+    await expect(
+      summarize(request, {
+        paseo,
+        provider: "   ",
+        fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow(/provider\/model/);
+    await expect(
+      summarize(request, {
+        paseo,
+        provider: "   ",
+        fallbackProviders: [],
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow(/provider\/model/);
+    await expect(
+      summarize(request, {
+        paseo,
+        provider: "claude-haiku-4-5",
+        fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow(/provider\/model/);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("does not retry on quota failure when fallbackProviders is omitted or explicitly empty", async () => {
     const { paseo, create } = fakePaseo({
       status: "error",
       final: null,
@@ -232,7 +443,15 @@ describe("summarize", () => {
         timeoutMs: 1000,
       }),
     ).rejects.toThrow("weekly limit");
-    expect(create).toHaveBeenCalledTimes(1);
+    await expect(
+      summarize(request, {
+        paseo,
+        provider: "claude/claude-haiku-4-5",
+        fallbackProviders: [],
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow("weekly limit");
+    expect(create).toHaveBeenCalledTimes(2);
   });
 
   it("does not try configured fallbacks on non-quota failures", async () => {
@@ -271,7 +490,7 @@ describe("summarize", () => {
       };
     });
     const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
-    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logged = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const summary = await summarize(request, {
         paseo,
@@ -288,6 +507,129 @@ describe("summarize", () => {
       ]);
     } finally {
       logged.mockRestore();
+    }
+  });
+
+  it("archives every attempt and rethrows the last error when all fallbacks are exhausted", async () => {
+    const finishes = [
+      { status: "error" as const, final: null, error: "You've hit your weekly limit", lastMessage: null },
+      { status: "error" as const, final: null, error: "429 Too Many Requests", lastMessage: null },
+      { status: "error" as const, final: null, error: "RESOURCE_EXHAUSTED", lastMessage: null },
+    ];
+    const archives: Array<ReturnType<typeof vi.fn>> = [];
+    let call = 0;
+    const create = vi.fn(async (_options: { config: { provider: string } }) => {
+      const finish = finishes[call] ?? finishes[finishes.length - 1]!;
+      call += 1;
+      const archive = vi.fn(async () => ({ archivedAt: "now" }));
+      archives.push(archive);
+      return {
+        id: `h${call}`,
+        waitForFinish: vi.fn(async () => finish),
+        archive,
+        respondToPermission: vi.fn(async () => {}),
+      };
+    });
+    const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+    const logged = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(
+        summarize(request, {
+          paseo,
+          provider: "claude/claude-haiku-4-5",
+          fallbackProviders: ["codex/gpt-5.1-codex-mini", "antigravity/gemini-3-flash"],
+          timeoutMs: 1000,
+        }),
+      ).rejects.toThrow("RESOURCE_EXHAUSTED");
+      expect(create).toHaveBeenCalledTimes(3);
+      for (const archive of archives) expect(archive).toHaveBeenCalled();
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it("continues retrying when deleteAgent and archive both reject on the failed first helper", async () => {
+    const finishes = [
+      { status: "error" as const, final: null, error: "You've hit your weekly limit", lastMessage: null },
+      { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"Second worked."}' },
+    ];
+    const archives: Array<ReturnType<typeof vi.fn>> = [];
+    let call = 0;
+    const create = vi.fn(async (_options: { config: { provider: string } }) => {
+      const finish = finishes[call] ?? finishes[finishes.length - 1]!;
+      call += 1;
+      const archive = vi.fn(async () => {
+        if (archives.length === 1) throw new Error("archive failed");
+        return { archivedAt: "now" };
+      });
+      archives.push(archive);
+      return {
+        id: `h${call}`,
+        waitForFinish: vi.fn(async () => finish),
+        archive,
+        respondToPermission: vi.fn(async () => {}),
+      };
+    });
+    const deleteAgent = vi.fn(async (id: string) => {
+      if (id === "h1") throw new Error("delete failed");
+    });
+    const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errored = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const summary = await summarize(request, {
+        paseo,
+        provider: "claude/claude-haiku-4-5",
+        fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+        timeoutMs: 1000,
+        deleteHelper: true,
+        deleteAgent,
+      });
+      expect(summary).toEqual({ text: "Second worked.", model: "codex/gpt-5.1-codex-mini" });
+      await vi.waitFor(() => {
+        expect(deleteAgent).toHaveBeenCalledWith("h1");
+        expect(deleteAgent).toHaveBeenCalledWith("h2");
+        expect(archives[0]).toHaveBeenCalled();
+      });
+    } finally {
+      warned.mockRestore();
+      errored.mockRestore();
+    }
+  });
+
+  it("sanitizes and truncates intermediate retry warning logs", async () => {
+    const noisyError = `You've hit your weekly limit\r\nsecond-line\u0007 ${"x".repeat(300)}`;
+    const finishes = [
+      { status: "error" as const, final: null, error: noisyError, lastMessage: null },
+      { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"Recovered."}' },
+    ];
+    let call = 0;
+    const create = vi.fn(async (_options: { config: { provider: string } }) => {
+      const finish = finishes[call] ?? finishes[finishes.length - 1]!;
+      call += 1;
+      return {
+        id: `h${call}`,
+        waitForFinish: vi.fn(async () => finish),
+        archive: vi.fn(async () => ({ archivedAt: "now" })),
+        respondToPermission: vi.fn(async () => {}),
+      };
+    });
+    const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await summarize(request, {
+        paseo,
+        provider: "claude/claude-haiku-4-5",
+        fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+        timeoutMs: 1000,
+      });
+      expect(warned).toHaveBeenCalledTimes(1);
+      const line = String(warned.mock.calls[0]?.[0] ?? "");
+      expect(line).not.toMatch(/[\r\n\u0000-\u001f\u007f]/);
+      expect(line).toContain("…");
+      expect(line.length).toBeLessThan(260);
+    } finally {
+      warned.mockRestore();
     }
   });
 
