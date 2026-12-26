@@ -193,7 +193,7 @@ export const DEFAULT_SUMMARY_PROMPT = [
 /** Maximum number of configured fallback pools to bound retry latency and queue-slot hold time. */
 export const MAX_SUMMARIZER_FALLBACKS = 8;
 
-const CONTROL_CHAR_RE = /[\r\n\u0000-\u001f\u007f]/;
+const CONTROL_CHAR_RE = /[\r\n\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
 /**
  * Normalizes and validates a `provider/model` selection using the Paseo SDK's
@@ -279,19 +279,18 @@ export const DEFAULT_ANNOUNCE: Record<AnnounceKey, boolean> = {
  * `.default()` value as-is without parsing it, which is why the defaults are
  * complete objects rather than `{}`.
  */
-export const HeraldConfigSchema = z.object({
-  summarizer: z
-    .object({
-      provider: ProviderModelSchema.default(DEFAULT_SUMMARIZER.provider),
-      fallbackProviders: z
-        .array(ProviderModelSchema)
-        .max(MAX_SUMMARIZER_FALLBACKS)
-        .default(() => [...DEFAULT_SUMMARIZER_FALLBACKS]),
-      timeoutMs: z.number().int().min(10_000).max(600_000).default(DEFAULT_SUMMARIZER.timeoutMs),
-      /** Blank is not an error: `buildPrompt` reads it as "use the default". */
-      prompt: z.string().default(DEFAULT_SUMMARY_PROMPT),
-    })
-    .default(() => ({ ...DEFAULT_SUMMARIZER, fallbackProviders: [...DEFAULT_SUMMARIZER_FALLBACKS] })),
+export const FallbackProvidersSchema = z
+  .array(ProviderModelSchema)
+  .max(MAX_SUMMARIZER_FALLBACKS);
+
+const summarizerCommonShape = {
+  fallbackProviders: FallbackProvidersSchema.default(() => [...DEFAULT_SUMMARIZER_FALLBACKS]),
+  timeoutMs: z.number().int().min(10_000).max(600_000).default(DEFAULT_SUMMARIZER.timeoutMs),
+  /** Blank is not an error: `buildPrompt` reads it as "use the default". */
+  prompt: z.string().default(DEFAULT_SUMMARY_PROMPT),
+};
+
+const sharedConfigShape = {
   announce: z
     .object({
       question: z.boolean().default(true),
@@ -311,8 +310,33 @@ export const HeraldConfigSchema = z.object({
       deleteHelpers: z.boolean().default(DEFAULT_CLEANUP.deleteHelpers),
     })
     .default(() => ({ ...DEFAULT_CLEANUP })),
+};
+
+export const HeraldConfigSchema = z.object({
+  summarizer: z
+    .object({
+      provider: ProviderModelSchema.default(DEFAULT_SUMMARIZER.provider),
+      ...summarizerCommonShape,
+    })
+    .default(() => ({ ...DEFAULT_SUMMARIZER, fallbackProviders: [...DEFAULT_SUMMARIZER_FALLBACKS] })),
+  ...sharedConfigShape,
 });
 export type HeraldConfig = z.infer<typeof HeraldConfigSchema>;
+
+/**
+ * Read-side schema permits `summarizer.provider: ""` so an invalid primary
+ * saved on disk suppresses helper dispatch without resetting saved announcement
+ * preferences or weakening `writeConfig`.
+ */
+export const ReadHeraldConfigSchema = z.object({
+  summarizer: z
+    .object({
+      provider: z.union([ProviderModelSchema, z.literal("")]).default(DEFAULT_SUMMARIZER.provider),
+      ...summarizerCommonShape,
+    })
+    .default(() => ({ ...DEFAULT_SUMMARIZER, fallbackProviders: [...DEFAULT_SUMMARIZER_FALLBACKS] })),
+  ...sharedConfigShape,
+});
 
 export const DEFAULT_CONFIG: HeraldConfig = {
   summarizer: { ...DEFAULT_SUMMARIZER, fallbackProviders: [...DEFAULT_SUMMARIZER.fallbackProviders] },
@@ -324,7 +348,7 @@ export const DEFAULT_CONFIG: HeraldConfig = {
 export const readConfig = defineRpc({
   name: "herald.config.read",
   input: z.object({}),
-  output: HeraldConfigSchema,
+  output: ReadHeraldConfigSchema,
 });
 
 export const writeConfig = defineRpc({

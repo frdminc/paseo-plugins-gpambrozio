@@ -230,8 +230,8 @@ class TerminalSummarizerError extends Error {
 /** Single-line, control-character-free diagnostic text bounded to `maxChars`. */
 export function sanitizeDiagnostic(value: string, maxChars = 120): string {
   const collapsed = value
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(/[\u0000-\u001f\u007f]+/g, "")
+    .replace(/[\r\n\t\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, "")
     .replace(/ {2,}/g, " ")
     .trim();
   if (maxChars <= 0) return "";
@@ -298,9 +298,10 @@ const QUOTA_ERROR_CODES = new Set([
 
 const AUTH_OR_PERMISSION_RE = new RegExp(
   [
-    String.raw`\b(?:http\s*|status(?:\s+code)?\s*[:=]?\s*)?(?:401|403)\b`,
-    String.raw`\bunauthorized\b|\bunauthenticated\b|\bforbidden\b`,
-    String.raw`\bpermission(?:s)?\s+denied\b|\baccess\s+denied\b|\bpermission_denied\b`,
+    String.raw`\b(?:http(?:\/\d(?:\.\d)?)?|status(?:\s+code)?|error(?:\s+code)?|code)\s*[:=]?\s*(?:401|403)\b`,
+    String.raw`\b(?:401\s+unauthorized|403\s+forbidden)\b`,
+    String.raw`\b(?:invalid_api_key|authentication_error|invalid_auth|auth_error|unauthorized|unauthenticated|forbidden|permission_denied|access_denied|insufficient_permissions|insufficient_scope|tool_permission_denied)\b`,
+    String.raw`\bpermission(?:s)?\s+denied\b|\baccess\s+denied\b`,
     String.raw`\binsufficient\s+(?:permissions?|privileges?|scopes?|roles?|access)\b`,
     String.raw`\b(?:invalid|missing|expired|revoked)\s+(?:api[\s_-]?key|token|credentials?|auth(?:entication)?)\b`,
     String.raw`\bapi[\s_-]?key\s+(?:is\s+)?(?:invalid|expired|revoked|missing)\b`,
@@ -313,21 +314,30 @@ const AUTH_OR_PERMISSION_RE = new RegExp(
 
 const QUOTA_FAILURE_RE = new RegExp(
   [
-    String.raw`\b429\s+too\s+many\s+requests\b|\b(?:http|status(?:\s+code)?|error|code)\s*[:=]?\s*429\b|\btoo\s+many\s+requests\b`,
+    String.raw`\b429\s+too\s+many\s+requests\b|\b(?:http(?:\/\d(?:\.\d)?)?|status(?:\s+code)?|error(?:\s+code)?|code)\s*[:=]?\s*429\b|\btoo\s+many\s+requests\b`,
+    String.raw`\b(?:rate_limit_error|rate_limit_exceeded|rate_limited|too_many_requests|insufficient_quota|quota_exceeded|resource_exhausted|billing_hard_limit_reached|billing_not_active|credit_balance_too_low|payment_required|spend_limit_reached|usage_limit_exceeded|over_quota)\b`,
     String.raw`\bresource[\s_-]?exhausted\b`,
-    String.raw`\brate[\s_-]?limit(?:ed|s|\s+exceeded|\s+reached)?\b`,
-    String.raw`\b(?:weekly|daily|monthly|hourly|usage|spend|spending|credit)\s+limit(?:\s+(?:reached|exceeded|hit))?\b`,
-    String.raw`\b(?:hit|reached|exceeded)\s+(?:your\s+|the\s+)?(?:weekly|daily|monthly|hourly|usage|spend|spending|rate)\s+limit\b`,
-    String.raw`\bspend[\s_-]?cap(?:\s+(?:reached|exceeded|hit))?\b`,
-    String.raw`\b(?:quota\s+(?:exceeded|exhausted|depleted|reached|limit)|exceeded\s+(?:your\s+)?(?:current\s+)?quota|over[\s_-]?quota|out\s+of\s+quota|insufficient[\s_-]?quota)\b`,
+    String.raw`\brate[\s_-]?limited\b|\brate[\s_-]?limit[\s_-]?(?:exceeded|reached|hit|error)\b`,
+    String.raw`\b(?:hit|reached|exceeded|over)\s+(?:your\s+|the\s+)?rate[\s_-]?limits?\b`,
+    String.raw`\b(?:weekly|daily|monthly|hourly|usage|spend|spending|credit)\s+limit\s+(?:reached|exceeded|hit)\b`,
+    String.raw`\b(?:hit|reached|exceeded|over)\s+(?:your\s+|the\s+)?(?:weekly|daily|monthly|hourly|usage|spend|spending|credit)\s+limit\b`,
+    String.raw`\bspend[\s_-]?cap\s+(?:reached|exceeded|hit)\b|\b(?:hit|reached|exceeded|over)\s+(?:your\s+|the\s+)?spend[\s_-]?cap\b`,
+    String.raw`\b(?:quota\s+(?:exceeded|exhausted|depleted|reached)|exceeded\s+(?:your\s+)?(?:current\s+)?quota|over[\s_-]?quota|out\s+of\s+quota|insufficient[\s_-]?quota)\b`,
     String.raw`\bout\s+of\s+(?:usage\s+)?credits?\b|\binsufficient\s+(?:credits?|funds?|balance)\b`,
     String.raw`\bcredit\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|empty|zero)\b|\bno\s+(?:remaining\s+)?(?:usage\s+)?credits?\b`,
-    String.raw`\badd\s+a\s+payment\s+method\b|\bpayment\s+required\b|\b(?:http|status(?:\s+code)?|error|code)\s*[:=]?\s*402\b`,
-    String.raw`\bbilling\s+(?:hard\s+)?limit(?:\s+(?:reached|exceeded))?\b|\bbilling\s+(?:not\s+active|inactive|disabled|suspended|past\s+due|required)\b`,
+    String.raw`\badd\s+a\s+payment\s+method\b|\bpayment\s+required\b|\b(?:http(?:\/\d(?:\.\d)?)?|status(?:\s+code)?|error(?:\s+code)?|code)\s*[:=]?\s*402\b`,
+    String.raw`\bbilling\s+(?:hard\s+)?limit\s+(?:reached|exceeded|hit)\b|\bbilling\s+(?:not\s+active|inactive|disabled|suspended|past\s+due|required)\b`,
     String.raw`\baccount\s+(?:is\s+)?(?:out\s+of\s+credits?|over\s+budget|suspended\s+for\s+billing)\b`,
   ].join("|"),
   "i",
 );
+
+const MAX_ERROR_CAUSE_DEPTH = 4;
+
+interface ErrorChainResult {
+  nodes: unknown[];
+  truncated: boolean;
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -335,19 +345,22 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function collectErrorChain(error: unknown): unknown[] {
+function collectErrorChain(error: unknown): ErrorChainResult {
   const nodes: unknown[] = [];
   const seen = new Set<unknown>();
   let current: unknown = error;
-  for (let depth = 0; depth < 4 && current !== undefined && current !== null; depth++) {
+  while (current !== undefined && current !== null) {
     if (typeof current === "object") {
-      if (seen.has(current)) break;
+      if (seen.has(current)) return { nodes, truncated: false };
       seen.add(current);
+    }
+    if (nodes.length >= MAX_ERROR_CAUSE_DEPTH) {
+      return { nodes, truncated: true };
     }
     nodes.push(current);
     current = asRecord(current)?.cause;
   }
-  return nodes;
+  return { nodes, truncated: false };
 }
 
 function extractStatuses(node: unknown): number[] {
@@ -408,7 +421,10 @@ function extractMessage(node: unknown): string {
  * are always terminal (never retried on another pool).
  */
 export function isSummarizerQuotaFailure(error: unknown): boolean {
-  const nodes = collectErrorChain(error);
+  const { nodes, truncated } = collectErrorChain(error);
+  // Fail closed when the cause chain extends beyond MAX_ERROR_CAUSE_DEPTH so a
+  // deeper terminal auth/permission error can never be masked by a quota wrapper.
+  if (truncated) return false;
   // Pass 1: terminal errors anywhere in the cause chain always win.
   for (const node of nodes) {
     if (node instanceof TerminalSummarizerError) return false;

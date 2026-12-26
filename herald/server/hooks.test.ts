@@ -768,6 +768,27 @@ describe("registerHooks", () => {
       errorSpy.mockRestore();
     }
   });
+
+  it("keeps disabled announcements off and suppresses summarize when provider is invalid or empty", async () => {
+    for (const provider of ["", "claude-haiku"]) {
+      const config: HeraldConfig = {
+        ...DEFAULT_CONFIG,
+        summarizer: { ...DEFAULT_CONFIG.summarizer, provider, fallbackProviders: ["codex/gpt-5.1-codex-mini"] },
+        announce: { ...DEFAULT_CONFIG.announce, finished: false, question: true },
+      };
+      const { store, summarize, publish, emit } = setup({}, config);
+      await emit("agent.turn.after", { agent, turnId: "t1", outcome: { kind: "completed" }, timeline });
+      expect(store.get("a1")?.summary.status).toBe("off");
+      expect(summarize).not.toHaveBeenCalled();
+      expect(publish).not.toHaveBeenCalled();
+
+      await emit("agent.permission.before", { agent, request: question });
+      await settle();
+      expect(store.get("a1")?.summary.status).toBe("failed");
+      expect(summarize).not.toHaveBeenCalled();
+      expect(publish.mock.calls.map((c) => c[1].summary.status)).toEqual(["failed"]);
+    }
+  });
 });
 
 describe("reading the turn that ended", () => {

@@ -9,7 +9,14 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
-import { DEFAULT_CONFIG, HeraldConfigSchema, type HeraldConfig } from "../shared/herald";
+import {
+  DEFAULT_CONFIG,
+  FallbackProvidersSchema,
+  HeraldConfigSchema,
+  ProviderModelSchema,
+  ReadHeraldConfigSchema,
+  type HeraldConfig,
+} from "../shared/herald";
 import { dataPath } from "./data-dir";
 
 function configPath(): string {
@@ -27,8 +34,8 @@ function formatBoundedIssue(error: {
   const pathText = first?.path && first.path.length > 0 ? first.path.map(String).join(".") : "config";
   const raw = `${pathText}: ${first?.message ?? "invalid value"}`;
   const cleaned = raw
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(/[\u0000-\u001f\u007f]+/g, "")
+    .replace(/[\r\n\t\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, "")
     .replace(/ {2,}/g, " ")
     .trim();
   return cleaned.length <= 160 ? cleaned : `${cleaned.slice(0, 159)}…`;
@@ -61,16 +68,37 @@ export async function readHeraldConfig(): Promise<HeraldConfig> {
   }
   const parsed = HeraldConfigSchema.safeParse(json);
   if (!parsed.success) {
-    if (isRecord(json) && isRecord(json.summarizer) && "fallbackProviders" in json.summarizer) {
-      const recovered = HeraldConfigSchema.safeParse({
-        ...json,
-        summarizer: { ...json.summarizer, fallbackProviders: [] },
-      });
-      if (recovered.success) {
-        console.warn(
-          `[herald] ignoring invalid summarizer.fallbackProviders in ${configPath()}; keeping other saved settings (${formatBoundedIssue(parsed.error)})`,
-        );
-        return recovered.data;
+    if (isRecord(json) && isRecord(json.summarizer)) {
+      const hasInvalidProvider =
+        "provider" in json.summarizer && !ProviderModelSchema.safeParse(json.summarizer.provider).success;
+      const hasInvalidFallbacks =
+        "fallbackProviders" in json.summarizer &&
+        !FallbackProvidersSchema.safeParse(json.summarizer.fallbackProviders).success;
+      if (hasInvalidProvider) {
+        const recovered = ReadHeraldConfigSchema.safeParse({
+          ...json,
+          summarizer: { ...json.summarizer, provider: "", fallbackProviders: [] },
+        });
+        if (recovered.success) {
+          const invalidFields = hasInvalidFallbacks
+            ? "summarizer.provider and summarizer.fallbackProviders"
+            : "summarizer.provider";
+          console.warn(
+            `[herald] ignoring invalid ${invalidFields} in ${configPath()}; suppressing summaries while keeping other saved settings (${formatBoundedIssue(parsed.error)})`,
+          );
+          return recovered.data;
+        }
+      } else if (hasInvalidFallbacks) {
+        const recovered = HeraldConfigSchema.safeParse({
+          ...json,
+          summarizer: { ...json.summarizer, fallbackProviders: [] },
+        });
+        if (recovered.success) {
+          console.warn(
+            `[herald] ignoring invalid summarizer.fallbackProviders in ${configPath()}; keeping other saved settings (${formatBoundedIssue(parsed.error)})`,
+          );
+          return recovered.data;
+        }
       }
     }
     console.error(`[herald] ${configPath()} is invalid, using defaults (${formatBoundedIssue(parsed.error)})`);

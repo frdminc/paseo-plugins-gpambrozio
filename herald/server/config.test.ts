@@ -1,3 +1,9 @@
+import type {
+  PluginHookAgent,
+  PluginHookContext,
+  PluginHookEvents,
+  PluginLifecycleRegistration,
+} from "@getpaseo/plugin/server";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,11 +13,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_CONFIG,
   MAX_SUMMARIZER_FALLBACKS,
+  readConfig,
   writeConfig,
   type HeraldConfig,
 } from "../shared/herald";
 import { readHeraldConfig, writeHeraldConfig } from "./config";
 import { pluginDir } from "./data-dir";
+import { registerHooks } from "./hooks";
+import type { AgentPermissionRequest, AgentTimelineItem, PaseoApi } from "./host-types";
+import { AttentionStore } from "./store";
+import { summarize as realSummarize } from "./summarize";
 
 let paseoHome = "";
 const previousHome = process.env.PASEO_HOME;
@@ -77,6 +88,136 @@ describe("readHeraldConfig", () => {
       } finally {
         warned.mockRestore();
       }
+    }
+  });
+
+  it("preserves saved announcement policy and suppresses model dispatch when saved primary is invalid", async () => {
+    const cases: Array<{ label: string; raw: string }> = [
+      {
+        label: "whitespace-only primary",
+        raw: JSON.stringify({
+          summarizer: { provider: "   ", fallbackProviders: ["codex/gpt-5.1-codex-mini"] },
+          announce: { question: true, plan: true, permission: false, finished: false, error: true },
+          cleanup: { deleteHelpers: false },
+        }),
+      },
+      {
+        label: "bare model primary",
+        raw: JSON.stringify({
+          summarizer: { provider: "claude-haiku", fallbackProviders: ["codex/gpt-5.1-codex-mini"] },
+          announce: { question: true, plan: true, permission: false, finished: false, error: true },
+          cleanup: { deleteHelpers: false },
+        }),
+      },
+      {
+        label: "invalid primary paired with malformed fallbacks and __proto__ key",
+        raw: '{"__proto__":{"heraldPolluted":true},"summarizer":{"provider":"claude-haiku","fallbackProviders":"bad"},"announce":{"question":true,"plan":true,"permission":false,"finished":false,"error":true},"cleanup":{"deleteHelpers":false}}',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await saveRawConfig(testCase.raw);
+        const loaded = await readHeraldConfig();
+        expect(loaded.summarizer.provider, testCase.label).toBe("");
+        expect(loaded.summarizer.fallbackProviders, testCase.label).toEqual([]);
+        expect(loaded.announce.finished, testCase.label).toBe(false);
+        expect(loaded.announce.permission, testCase.label).toBe(false);
+        expect(loaded.cleanup.deleteHelpers, testCase.label).toBe(false);
+        expect(readConfig.output.safeParse(loaded).success, testCase.label).toBe(true);
+        expect(writeConfig.input.safeParse(loaded).success, testCase.label).toBe(false);
+        expect(({} as Record<string, unknown>).heraldPolluted, testCase.label).toBeUndefined();
+        expect(warned, testCase.label).toHaveBeenCalledTimes(1);
+        const line = String(warned.mock.calls[0]?.[0] ?? "");
+        expect(line, testCase.label).not.toMatch(/[\r\n\u0000-\u001f\u007f-\u009f\u2028\u2029]/);
+
+        // End-to-end with real hooks and real summarizer: zero SDK helpers created.
+        const create = vi.fn(async (_options: { config: { provider: string } }) => {
+          throw new Error("should never spawn a helper");
+        });
+        const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+        const handlers: Record<string, (event: unknown, context: PluginHookContext) => Promise<void>> = {};
+        const server = {
+          addHook(name: keyof PluginHookEvents, handler: (event: unknown, context: PluginHookContext) => Promise<void>) {
+            handlers[name] = handler;
+            return () => {
+              delete handlers[name];
+            };
+          },
+        } as unknown as PluginLifecycleRegistration;
+        const store = new AttentionStore(null);
+        const publish = vi.fn(async () => {});
+        const agent: PluginHookAgent = {
+          id: "a1",
+          workspaceId: "w1",
+          parentAgentId: null,
+          provider: "claude",
+          cwd: "/repo",
+          title: "Login fix",
+          background: false,
+          metadata: {},
+        };
+        const timeline: AgentTimelineItem[] = [
+          { type: "user_message", text: "Fix bug" },
+          { type: "assistant_message", text: "Done." },
+        ];
+        const question: AgentPermissionRequest = {
+          id: "p1",
+          provider: "claude",
+          name: "AskUserQuestion",
+          kind: "question",
+          title: "Which DB?",
+          input: { questions: [{ question: "Which DB?", options: [{ label: "Postgres" }] }] },
+        };
+        registerHooks(server, {
+          store,
+          readConfig: readHeraldConfig,
+          summarize: realSummarize,
+          readTurn: async () => timeline,
+          workspaceTitle: async () => "Shop",
+          isRunning: async () => false,
+          publish,
+        });
+        const ctx = { paseo, signal: new AbortController().signal };
+
+        // Disabled announcement remains off with zero publish and zero helper creates.
+        await handlers["agent.turn.after"]?.({ agent, turnId: "t1", outcome: { kind: "completed" } }, ctx);
+        expect(store.get("a1")?.summary.status, testCase.label).toBe("off");
+        expect(publish, testCase.label).not.toHaveBeenCalled();
+        expect(create, testCase.label).not.toHaveBeenCalled();
+
+        // Enabled question fails locally with fallback speech and zero helper creates.
+        await handlers["agent.permission.before"]?.({ agent, request: question }, ctx);
+        expect(store.get("a1")?.summary.status, testCase.label).toBe("failed");
+        expect(publish, testCase.label).toHaveBeenCalledTimes(1);
+        expect(create, testCase.label).not.toHaveBeenCalled();
+      } finally {
+        warned.mockRestore();
+      }
+    }
+  });
+
+  it("strips Unicode line separators and C1 controls from logged config issues", async () => {
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await saveRawConfig(
+        JSON.stringify({
+          summarizer: {
+            provider: "claude/haiku\u2028bad\u0085end",
+            fallbackProviders: [],
+          },
+          announce: { question: true, plan: true, permission: true, finished: false, error: true },
+        }),
+      );
+      const loaded = await readHeraldConfig();
+      expect(loaded.summarizer.provider).toBe("");
+      expect(loaded.announce.finished).toBe(false);
+      expect(warned).toHaveBeenCalledTimes(1);
+      const line = String(warned.mock.calls[0]?.[0] ?? "");
+      expect(line).not.toMatch(/[\r\n\u0000-\u001f\u007f-\u009f\u2028\u2029]/);
+    } finally {
+      warned.mockRestore();
     }
   });
 

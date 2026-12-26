@@ -235,9 +235,9 @@ describe("summarizerProviderChain", () => {
 });
 
 describe("sanitizeDiagnostic", () => {
-  it("strips newlines and control characters and truncates long strings", () => {
-    const cleaned = sanitizeDiagnostic(`first\r\nsecond\t\u0007${"x".repeat(200)}`, 60);
-    expect(cleaned).not.toMatch(/[\r\n\u0000-\u001f\u007f]/);
+  it("strips ASCII/C1 controls and Unicode line separators and truncates long strings", () => {
+    const cleaned = sanitizeDiagnostic(`first\r\nsecond\u2028third\u2029fourth\u0085\u009b\t\u0007${"x".repeat(200)}`, 60);
+    expect(cleaned).not.toMatch(/[\r\n\u0000-\u001f\u007f-\u009f\u2028\u2029]/);
     expect(cleaned.length).toBeLessThanOrEqual(60);
     expect(cleaned.endsWith("…")).toBe(true);
   });
@@ -247,6 +247,10 @@ describe("isSummarizerQuotaFailure", () => {
   it("matches explicit billing, quota, and rate-limit errors", () => {
     expect(isSummarizerQuotaFailure(new Error("429 Too Many Requests"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("RESOURCE_EXHAUSTED"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error("billing_hard_limit_reached"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error('{"code":"billing_hard_limit_reached"}'))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error("429 Too Many Requests: 403 requests/min exceeded"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error("You've hit your weekly limit (403 credits used)"))).toBe(true);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { status: 429 }))).toBe(true);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { status: 402 }))).toBe(true);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { code: "insufficient_quota" }))).toBe(true);
@@ -259,8 +263,15 @@ describe("isSummarizerQuotaFailure", () => {
     expect(isSummarizerQuotaFailure(new Error("rate limit exceeded"))).toBe(true);
   });
 
-  it("rejects auth, permission, bare-word, tool, and timeout errors", () => {
+  it("rejects auth, permission, status-only 401/403, non-exhaustion prose, tool, and timeout errors", () => {
     expect(isSummarizerQuotaFailure(new Error("Insufficient permissions for this API key"))).toBe(false);
+    expect(
+      isSummarizerQuotaFailure(new Error('{"code":"invalid_api_key","message":"Could not read the rate limit policy"}')),
+    ).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error("Could not read the rate limit policy"))).toBe(false);
+    expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { status: 401 }))).toBe(false);
+    expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { status: 403 }))).toBe(false);
+    expect(isSummarizerQuotaFailure(Object.assign(new Error("429 Too Many Requests"), { status: 403 }))).toBe(false);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("Forbidden: quota check failed"), { status: 403 }))).toBe(false);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("Unauthorized: rate limit"), { status: 401 }))).toBe(false);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("Access denied"), { code: "permission_denied" }))).toBe(false);
@@ -271,6 +282,38 @@ describe("isSummarizerQuotaFailure", () => {
     expect(isSummarizerQuotaFailure(new Error("insufficient context length"))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error("The summary agent tried to use a tool."))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error("The summary agent ended with status timeout."))).toBe(false);
+  });
+
+  it("fails closed on truncated cause chains and terminates cleanly on cyclic chains", () => {
+    const depth5 = Object.assign(new Error("Request failed"), { status: 403 });
+    const depth4 = new Error("wrap 4", { cause: depth5 });
+    const depth3 = new Error("wrap 3", { cause: depth4 });
+    const depth2 = new Error("wrap 2", { cause: depth3 });
+    const depth1 = Object.assign(new Error("429 Too Many Requests", { cause: depth2 }), { status: 429 });
+    expect(isSummarizerQuotaFailure(depth1)).toBe(false);
+
+    const cycleA: Error & { cause?: unknown } = Object.assign(new Error("429 Too Many Requests"), { status: 429 });
+    const cycleB = new Error("wrap", { cause: cycleA });
+    cycleA.cause = cycleB;
+    expect(isSummarizerQuotaFailure(cycleA)).toBe(true);
+
+    const c1: Error & { cause?: unknown } = new Error("429 Too Many Requests");
+    const c2 = new Error("wrap 2");
+    const c3 = new Error("wrap 3");
+    const c4 = Object.assign(new Error("wrap 4", { cause: c1 }), { status: 403 });
+    (c1 as { cause?: unknown }).cause = c2;
+    (c2 as { cause?: unknown }).cause = c3;
+    (c3 as { cause?: unknown }).cause = c4;
+    expect(isSummarizerQuotaFailure(c1)).toBe(false);
+
+    const q1: Error & { cause?: unknown } = new Error("429 Too Many Requests");
+    const q2 = new Error("wrap 2");
+    const q3 = new Error("wrap 3");
+    const q4 = new Error("wrap 4", { cause: q1 });
+    (q1 as { cause?: unknown }).cause = q2;
+    (q2 as { cause?: unknown }).cause = q3;
+    (q3 as { cause?: unknown }).cause = q4;
+    expect(isSummarizerQuotaFailure(q1)).toBe(true);
   });
 });
 
@@ -348,6 +391,66 @@ describe("summarize", () => {
         expect(create).toHaveBeenCalledTimes(2);
       } finally {
         logged.mockRestore();
+      }
+    }
+  });
+
+  it("does not retry on stringified invalid_api_key or bare rate-limit policy prose", async () => {
+    for (const errText of [
+      '{"code":"invalid_api_key","message":"Could not read the rate limit policy"}',
+      "Could not read the rate limit policy",
+    ]) {
+      const { paseo, create } = fakePaseo({
+        status: "error",
+        final: null,
+        error: errText,
+        lastMessage: null,
+      });
+      await expect(
+        summarize(request, {
+          paseo,
+          provider: "claude/claude-haiku-4-5",
+          fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+          timeoutMs: 1000,
+        }),
+      ).rejects.toThrow();
+      expect(create).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("retries on text-only billing_hard_limit_reached and quota messages containing unrelated 403", async () => {
+    for (const errText of [
+      "billing_hard_limit_reached",
+      "429 Too Many Requests: 403 requests/min exceeded",
+    ]) {
+      const finishes = [
+        { status: "error" as const, final: null, error: errText, lastMessage: null },
+        { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"Recovered."}' },
+      ];
+      let call = 0;
+      const create = vi.fn(async (_options: { config: { provider: string } }) => {
+        const finish = finishes[call] ?? finishes[finishes.length - 1]!;
+        call += 1;
+        return {
+          id: `h${call}`,
+          waitForFinish: vi.fn(async () => finish),
+          archive: vi.fn(async () => ({ archivedAt: "now" })),
+          respondToPermission: vi.fn(async () => {}),
+        };
+      });
+      const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+      const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const summary = await summarize(request, {
+          paseo,
+          provider: "claude/claude-haiku-4-5",
+          fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+          timeoutMs: 1000,
+        });
+        expect(summary).toEqual({ text: "Recovered.", model: "codex/gpt-5.1-codex-mini" });
+        expect(create).toHaveBeenCalledTimes(2);
+      } finally {
+        warned.mockRestore();
       }
     }
   });
@@ -554,17 +657,22 @@ describe("summarize", () => {
       { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"Second worked."}' },
     ];
     const archives: Array<ReturnType<typeof vi.fn>> = [];
+    let archiveRejected = false;
     let call = 0;
     const create = vi.fn(async (_options: { config: { provider: string } }) => {
       const finish = finishes[call] ?? finishes[finishes.length - 1]!;
       call += 1;
+      const helperNumber = call;
       const archive = vi.fn(async () => {
-        if (archives.length === 1) throw new Error("archive failed");
+        if (helperNumber === 1) {
+          archiveRejected = true;
+          throw new Error("archive failed");
+        }
         return { archivedAt: "now" };
       });
       archives.push(archive);
       return {
-        id: `h${call}`,
+        id: `h${helperNumber}`,
         waitForFinish: vi.fn(async () => finish),
         archive,
         respondToPermission: vi.fn(async () => {}),
@@ -590,6 +698,7 @@ describe("summarize", () => {
         expect(deleteAgent).toHaveBeenCalledWith("h1");
         expect(deleteAgent).toHaveBeenCalledWith("h2");
         expect(archives[0]).toHaveBeenCalled();
+        expect(archiveRejected).toBe(true);
       });
     } finally {
       warned.mockRestore();
@@ -598,7 +707,7 @@ describe("summarize", () => {
   });
 
   it("sanitizes and truncates intermediate retry warning logs", async () => {
-    const noisyError = `You've hit your weekly limit\r\nsecond-line\u0007 ${"x".repeat(300)}`;
+    const noisyError = `You've hit your weekly limit\r\nsecond\u2028line\u2029here\u0085\u0007 ${"x".repeat(300)}`;
     const finishes = [
       { status: "error" as const, final: null, error: noisyError, lastMessage: null },
       { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"Recovered."}' },
@@ -625,7 +734,7 @@ describe("summarize", () => {
       });
       expect(warned).toHaveBeenCalledTimes(1);
       const line = String(warned.mock.calls[0]?.[0] ?? "");
-      expect(line).not.toMatch(/[\r\n\u0000-\u001f\u007f]/);
+      expect(line).not.toMatch(/[\r\n\u0000-\u001f\u007f-\u009f\u2028\u2029]/);
       expect(line).toContain("…");
       expect(line.length).toBeLessThan(260);
     } finally {
