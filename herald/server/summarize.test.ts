@@ -249,6 +249,8 @@ describe("isSummarizerQuotaFailure", () => {
     expect(isSummarizerQuotaFailure(new Error("RESOURCE_EXHAUSTED"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("billing_hard_limit_reached"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error('{"code":"billing_hard_limit_reached"}'))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error('{"status":429}'))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error('{"status":"429"}'))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("429 Too Many Requests: 403 requests/min exceeded"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("You've hit your weekly limit (403 credits used)"))).toBe(true);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { status: 429 }))).toBe(true);
@@ -268,7 +270,20 @@ describe("isSummarizerQuotaFailure", () => {
     expect(
       isSummarizerQuotaFailure(new Error('{"code":"invalid_api_key","message":"Could not read the rate limit policy"}')),
     ).toBe(false);
+    expect(
+      isSummarizerQuotaFailure(new Error('{"code":"invalid_api_key","message":"rate limit exceeded"}')),
+    ).toBe(false);
+    expect(
+      isSummarizerQuotaFailure(new Error('{"status":403,"message":"rate limit exceeded"}')),
+    ).toBe(false);
+    expect(
+      isSummarizerQuotaFailure(new Error('{"status":"403","message":"rate limit exceeded"}')),
+    ).toBe(false);
+    expect(
+      isSummarizerQuotaFailure(new Error('{"status":403,"message":"rate limit exceeded')),
+    ).toBe(false);
     expect(isSummarizerQuotaFailure(new Error("Could not read the rate limit policy"))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error("Could not read the rate_limit_error policy"))).toBe(false);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { status: 401 }))).toBe(false);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { status: 403 }))).toBe(false);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("429 Too Many Requests"), { status: 403 }))).toBe(false);
@@ -395,10 +410,14 @@ describe("summarize", () => {
     }
   });
 
-  it("does not retry on stringified invalid_api_key or bare rate-limit policy prose", async () => {
+  it("does not retry on stringified terminal status/code even with quota prose or bare policy prose", async () => {
     for (const errText of [
       '{"code":"invalid_api_key","message":"Could not read the rate limit policy"}',
+      '{"code":"invalid_api_key","message":"rate limit exceeded"}',
+      '{"status":403,"message":"rate limit exceeded"}',
+      '{"status":"403","message":"rate limit exceeded"}',
       "Could not read the rate limit policy",
+      "Could not read the rate_limit_error policy",
     ]) {
       const { paseo, create } = fakePaseo({
         status: "error",
@@ -418,9 +437,12 @@ describe("summarize", () => {
     }
   });
 
-  it("retries on text-only billing_hard_limit_reached and quota messages containing unrelated 403", async () => {
+  it("retries on text-only billing_hard_limit_reached, JSON 429 statuses, and quota messages with unrelated 403", async () => {
     for (const errText of [
       "billing_hard_limit_reached",
+      '{"code":"billing_hard_limit_reached"}',
+      '{"status":429}',
+      '{"status":"429"}',
       "429 Too Many Requests: 403 requests/min exceeded",
     ]) {
       const finishes = [

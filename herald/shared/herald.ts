@@ -283,9 +283,11 @@ export const FallbackProvidersSchema = z
   .array(ProviderModelSchema)
   .max(MAX_SUMMARIZER_FALLBACKS);
 
+export const SummarizerTimeoutSchema = z.number().int().min(10_000).max(600_000);
+
 const summarizerCommonShape = {
   fallbackProviders: FallbackProvidersSchema.default(() => [...DEFAULT_SUMMARIZER_FALLBACKS]),
-  timeoutMs: z.number().int().min(10_000).max(600_000).default(DEFAULT_SUMMARIZER.timeoutMs),
+  timeoutMs: SummarizerTimeoutSchema.default(DEFAULT_SUMMARIZER.timeoutMs),
   /** Blank is not an error: `buildPrompt` reads it as "use the default". */
   prompt: z.string().default(DEFAULT_SUMMARY_PROMPT),
 };

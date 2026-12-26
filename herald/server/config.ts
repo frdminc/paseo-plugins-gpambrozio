@@ -10,11 +10,19 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import {
+  ANNOUNCE_KEYS,
+  DEFAULT_ANNOUNCE,
+  DEFAULT_CLEANUP,
   DEFAULT_CONFIG,
+  DEFAULT_SUBAGENTS,
+  DEFAULT_SUMMARIZER,
+  DEFAULT_SUMMARIZER_FALLBACKS,
+  DEFAULT_SUMMARY_PROMPT,
   FallbackProvidersSchema,
   HeraldConfigSchema,
   ProviderModelSchema,
   ReadHeraldConfigSchema,
+  SummarizerTimeoutSchema,
   type HeraldConfig,
 } from "../shared/herald";
 import { dataPath } from "./data-dir";
@@ -27,7 +35,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function formatBoundedIssue(error: {
+/** Formats the first Zod issue as a single Unicode-scrubbed line capped at 160 chars. */
+export function formatBoundedIssue(error: {
   issues?: ReadonlyArray<{ path?: ReadonlyArray<PropertyKey>; message?: string }>;
 }): string {
   const first = error.issues?.[0];
@@ -41,12 +50,98 @@ function formatBoundedIssue(error: {
   return cleaned.length <= 160 ? cleaned : `${cleaned.slice(0, 159)}…`;
 }
 
+function recoverPartialConfig(json: Record<string, unknown>): {
+  config: HeraldConfig;
+  invalidFields: string[];
+} {
+  const invalidFields: string[] = [];
+
+  const announce = { ...DEFAULT_ANNOUNCE };
+  if (isRecord(json.announce)) {
+    for (const key of ANNOUNCE_KEYS) {
+      if (!(key in json.announce)) continue;
+      const value = json.announce[key];
+      if (typeof value === "boolean") announce[key] = value;
+      else invalidFields.push(`announce.${key}`);
+    }
+  } else if ("announce" in json) {
+    invalidFields.push("announce");
+  }
+
+  const subagents = { ...DEFAULT_SUBAGENTS };
+  if (isRecord(json.subagents)) {
+    if ("announce" in json.subagents) {
+      if (typeof json.subagents.announce === "boolean") subagents.announce = json.subagents.announce;
+      else invalidFields.push("subagents.announce");
+    }
+  } else if ("subagents" in json) {
+    invalidFields.push("subagents");
+  }
+
+  const cleanup = { ...DEFAULT_CLEANUP };
+  if (isRecord(json.cleanup)) {
+    if ("deleteHelpers" in json.cleanup) {
+      if (typeof json.cleanup.deleteHelpers === "boolean") cleanup.deleteHelpers = json.cleanup.deleteHelpers;
+      else invalidFields.push("cleanup.deleteHelpers");
+    }
+  } else if ("cleanup" in json) {
+    invalidFields.push("cleanup");
+  }
+
+  const summarizer = {
+    provider: DEFAULT_SUMMARIZER.provider,
+    fallbackProviders: [...DEFAULT_SUMMARIZER_FALLBACKS],
+    timeoutMs: DEFAULT_SUMMARIZER.timeoutMs,
+    prompt: DEFAULT_SUMMARY_PROMPT,
+  };
+  if ("summarizer" in json && !isRecord(json.summarizer)) {
+    // Non-object summarizer suppresses dispatch rather than reverting to Claude Haiku.
+    summarizer.provider = "";
+    summarizer.fallbackProviders = [];
+    invalidFields.push("summarizer");
+  } else if (isRecord(json.summarizer)) {
+    if ("timeoutMs" in json.summarizer) {
+      const parsedTimeout = SummarizerTimeoutSchema.safeParse(json.summarizer.timeoutMs);
+      if (parsedTimeout.success) summarizer.timeoutMs = parsedTimeout.data;
+      else invalidFields.push("summarizer.timeoutMs");
+    }
+    if ("prompt" in json.summarizer) {
+      if (typeof json.summarizer.prompt === "string") summarizer.prompt = json.summarizer.prompt;
+      else invalidFields.push("summarizer.prompt");
+    }
+    if ("provider" in json.summarizer) {
+      const parsedProvider = ProviderModelSchema.safeParse(json.summarizer.provider);
+      if (parsedProvider.success) {
+        summarizer.provider = parsedProvider.data;
+      } else {
+        summarizer.provider = "";
+        summarizer.fallbackProviders = [];
+        invalidFields.push("summarizer.provider");
+      }
+    }
+    if ("fallbackProviders" in json.summarizer) {
+      const parsedFallbacks = FallbackProvidersSchema.safeParse(json.summarizer.fallbackProviders);
+      if (!parsedFallbacks.success) {
+        summarizer.fallbackProviders = [];
+        invalidFields.push("summarizer.fallbackProviders");
+      } else if (summarizer.provider !== "") {
+        summarizer.fallbackProviders = [...parsedFallbacks.data];
+      } else {
+        summarizer.fallbackProviders = [];
+      }
+    }
+  }
+
+  const config = ReadHeraldConfigSchema.parse({ summarizer, announce, subagents, cleanup });
+  return { config, invalidFields };
+}
+
 /**
- * A missing file is the normal first run and yields the defaults. When only
- * `summarizer.fallbackProviders` is invalid on disk, it is disabled (`[]`) so
- * the operator's saved primary model and announcement settings stay intact.
- * Other invalid files are reported (bounded) and fall back to defaults so a
- * hook never throws and silently stops announcing.
+ * A missing file is the normal first run and yields the defaults. When a saved
+ * JSON object fails strict validation, each section and field is recovered
+ * independently so valid announcement/cleanup preferences are preserved. An
+ * explicitly invalid `summarizer.provider` (or non-object `summarizer`) always
+ * suppresses model dispatch (`provider: ""`, `fallbackProviders: []`).
  */
 export async function readHeraldConfig(): Promise<HeraldConfig> {
   let raw: string;
@@ -68,38 +163,14 @@ export async function readHeraldConfig(): Promise<HeraldConfig> {
   }
   const parsed = HeraldConfigSchema.safeParse(json);
   if (!parsed.success) {
-    if (isRecord(json) && isRecord(json.summarizer)) {
-      const hasInvalidProvider =
-        "provider" in json.summarizer && !ProviderModelSchema.safeParse(json.summarizer.provider).success;
-      const hasInvalidFallbacks =
-        "fallbackProviders" in json.summarizer &&
-        !FallbackProvidersSchema.safeParse(json.summarizer.fallbackProviders).success;
-      if (hasInvalidProvider) {
-        const recovered = ReadHeraldConfigSchema.safeParse({
-          ...json,
-          summarizer: { ...json.summarizer, provider: "", fallbackProviders: [] },
-        });
-        if (recovered.success) {
-          const invalidFields = hasInvalidFallbacks
-            ? "summarizer.provider and summarizer.fallbackProviders"
-            : "summarizer.provider";
-          console.warn(
-            `[herald] ignoring invalid ${invalidFields} in ${configPath()}; suppressing summaries while keeping other saved settings (${formatBoundedIssue(parsed.error)})`,
-          );
-          return recovered.data;
-        }
-      } else if (hasInvalidFallbacks) {
-        const recovered = HeraldConfigSchema.safeParse({
-          ...json,
-          summarizer: { ...json.summarizer, fallbackProviders: [] },
-        });
-        if (recovered.success) {
-          console.warn(
-            `[herald] ignoring invalid summarizer.fallbackProviders in ${configPath()}; keeping other saved settings (${formatBoundedIssue(parsed.error)})`,
-          );
-          return recovered.data;
-        }
-      }
+    if (isRecord(json)) {
+      const { config, invalidFields } = recoverPartialConfig(json);
+      const summary = invalidFields.length > 0 ? invalidFields.join(", ") : "unknown fields";
+      const suppression = config.summarizer.provider === "" ? "suppressing summaries while " : "";
+      console.warn(
+        `[herald] ignoring invalid ${summary} in ${configPath()}; ${suppression}keeping other saved settings (${formatBoundedIssue(parsed.error)})`,
+      );
+      return config;
     }
     console.error(`[herald] ${configPath()} is invalid, using defaults (${formatBoundedIssue(parsed.error)})`);
     return structuredClone(DEFAULT_CONFIG);

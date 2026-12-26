@@ -260,6 +260,19 @@ export function registerHooks(server: PluginLifecycleRegistration, deps: HookDep
           fallback: fallbackSpeech(base),
         },
       };
+      if (reason === "finished") {
+        const generation = generationOf(agent.id);
+        void outran(agent.id, generation, paseo, true)
+          .then((stale) => {
+            if (stale) return;
+            deps.store.upsert(invalid);
+            void publish(paseo, invalid);
+          })
+          .catch((error: unknown) => {
+            console.error(`[herald] could not check liveness for agent ${agent.id}:`, error);
+          });
+        return;
+      }
       deps.store.upsert(invalid);
       void publish(paseo, invalid);
       return;

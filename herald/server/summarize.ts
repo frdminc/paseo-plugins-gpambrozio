@@ -296,15 +296,47 @@ const QUOTA_ERROR_CODES = new Set([
   "402",
 ]);
 
+const TERMINAL_UNDERSCORE_CODES = [
+  "authentication_error",
+  "invalid_api_key",
+  "invalid_auth",
+  "auth_error",
+  "permission_denied",
+  "access_denied",
+  "insufficient_permissions",
+  "insufficient_scope",
+  "tool_permission_denied",
+].join("|");
+
+const QUOTA_UNDERSCORE_CODES = [
+  "rate_limit_error",
+  "rate_limit_exceeded",
+  "rate_limited",
+  "too_many_requests",
+  "insufficient_quota",
+  "quota_exceeded",
+  "resource_exhausted",
+  "billing_hard_limit_reached",
+  "billing_not_active",
+  "credit_balance_too_low",
+  "payment_required",
+  "spend_limit_reached",
+  "usage_limit_exceeded",
+  "over_quota",
+].join("|");
+
 const AUTH_OR_PERMISSION_RE = new RegExp(
   [
-    String.raw`\b(?:http(?:\/\d(?:\.\d)?)?|status(?:\s+code)?|error(?:\s+code)?|code)\s*[:=]?\s*(?:401|403)\b`,
+    String.raw`["']?(?:http(?:\/\d(?:\.\d)?)?|status(?:[\s_-]?code)?|http[\s_-]?status|error(?:[\s_-]?code)?|code)["']?\s*[:=]\s*["']?(?:401|403)["']?(?=\b|["',}\s]|$)`,
+    String.raw`\b(?:http(?:\/\d(?:\.\d)?)?|status(?:\s+code)?|error(?:\s+code)?)\s+(?:401|403)\b`,
     String.raw`\b(?:401\s+unauthorized|403\s+forbidden)\b`,
-    String.raw`\b(?:invalid_api_key|authentication_error|invalid_auth|auth_error|unauthorized|unauthenticated|forbidden|permission_denied|access_denied|insufficient_permissions|insufficient_scope|tool_permission_denied)\b`,
+    String.raw`["']?(?:code|error(?:[\s_-]?code)?|type|reason|status)["']?\s*[:=]\s*["']?(?:${TERMINAL_UNDERSCORE_CODES}|unauthorized|unauthenticated|forbidden)["']?(?=\b|["',}\s]|$)`,
+    String.raw`^\s*(?:(?:api|http|rpc|grpc|provider)?\s*error\s*[:\-]\s*|(?:401|403)\s+)?(?:${TERMINAL_UNDERSCORE_CODES})(?:\s*[:\-].*|\s*$)`,
+    String.raw`\b(?:unauthorized|unauthenticated|forbidden)\b`,
     String.raw`\bpermission(?:s)?\s+denied\b|\baccess\s+denied\b`,
     String.raw`\binsufficient\s+(?:permissions?|privileges?|scopes?|roles?|access)\b`,
-    String.raw`\b(?:invalid|missing|expired|revoked)\s+(?:api[\s_-]?key|token|credentials?|auth(?:entication)?)\b`,
-    String.raw`\bapi[\s_-]?key\s+(?:is\s+)?(?:invalid|expired|revoked|missing)\b`,
+    String.raw`\b(?:invalid|missing|expired|revoked)\s+(?:api[\s-]+key|token|credentials?|auth(?:entication)?)\b`,
+    String.raw`\bapi[\s-]+key\s+(?:is\s+)?(?:invalid|expired|revoked|missing)\b`,
     String.raw`\b(?:authentication|authorization)\s+(?:failed|error|required)\b`,
     String.raw`\bnot\s+(?:authorized|permitted)\b|\bfailed\s+to\s+authenticate\b`,
     String.raw`\btried\s+to\s+use\s+a\s+tool\b`,
@@ -314,18 +346,21 @@ const AUTH_OR_PERMISSION_RE = new RegExp(
 
 const QUOTA_FAILURE_RE = new RegExp(
   [
-    String.raw`\b429\s+too\s+many\s+requests\b|\b(?:http(?:\/\d(?:\.\d)?)?|status(?:\s+code)?|error(?:\s+code)?|code)\s*[:=]?\s*429\b|\btoo\s+many\s+requests\b`,
-    String.raw`\b(?:rate_limit_error|rate_limit_exceeded|rate_limited|too_many_requests|insufficient_quota|quota_exceeded|resource_exhausted|billing_hard_limit_reached|billing_not_active|credit_balance_too_low|payment_required|spend_limit_reached|usage_limit_exceeded|over_quota)\b`,
-    String.raw`\bresource[\s_-]?exhausted\b`,
-    String.raw`\brate[\s_-]?limited\b|\brate[\s_-]?limit[\s_-]?(?:exceeded|reached|hit|error)\b`,
-    String.raw`\b(?:hit|reached|exceeded|over)\s+(?:your\s+|the\s+)?rate[\s_-]?limits?\b`,
+    String.raw`\b429\s+too\s+many\s+requests\b|\btoo\s+many\s+requests\b`,
+    String.raw`["']?(?:http(?:\/\d(?:\.\d)?)?|status(?:[\s_-]?code)?|http[\s_-]?status|error(?:[\s_-]?code)?|code)["']?\s*[:=]\s*["']?(?:429|402)["']?(?=\b|["',}\s]|$)`,
+    String.raw`\b(?:http(?:\/\d(?:\.\d)?)?|status(?:\s+code)?|error(?:\s+code)?)\s+(?:429|402)\b`,
+    String.raw`["']?(?:code|error(?:[\s_-]?code)?|type|reason|status)["']?\s*[:=]\s*["']?(?:${QUOTA_UNDERSCORE_CODES})["']?(?=\b|["',}\s]|$)`,
+    String.raw`^\s*(?:(?:api|http|rpc|grpc|provider)?\s*error\s*[:\-]\s*|(?:429|402)\s+)?(?:${QUOTA_UNDERSCORE_CODES})(?:\s*[:\-].*|\s*$)`,
+    String.raw`\bresource[\s-]+exhausted\b`,
+    String.raw`\brate[\s-]+limited\b|\brate[\s-]+limit[\s-]+(?:exceeded|reached|hit|error)\b`,
+    String.raw`\b(?:hit|reached|exceeded|over)\s+(?:your\s+|the\s+)?rate[\s-]+limits?\b`,
     String.raw`\b(?:weekly|daily|monthly|hourly|usage|spend|spending|credit)\s+limit\s+(?:reached|exceeded|hit)\b`,
     String.raw`\b(?:hit|reached|exceeded|over)\s+(?:your\s+|the\s+)?(?:weekly|daily|monthly|hourly|usage|spend|spending|credit)\s+limit\b`,
-    String.raw`\bspend[\s_-]?cap\s+(?:reached|exceeded|hit)\b|\b(?:hit|reached|exceeded|over)\s+(?:your\s+|the\s+)?spend[\s_-]?cap\b`,
-    String.raw`\b(?:quota\s+(?:exceeded|exhausted|depleted|reached)|exceeded\s+(?:your\s+)?(?:current\s+)?quota|over[\s_-]?quota|out\s+of\s+quota|insufficient[\s_-]?quota)\b`,
+    String.raw`\bspend[\s-]+cap\s+(?:reached|exceeded|hit)\b|\b(?:hit|reached|exceeded|over)\s+(?:your\s+|the\s+)?spend[\s-]+cap\b`,
+    String.raw`\b(?:quota\s+(?:exceeded|exhausted|depleted|reached)|exceeded\s+(?:your\s+)?(?:current\s+)?quota|over[\s-]+quota|out\s+of\s+quota|insufficient[\s-]+quota)\b`,
     String.raw`\bout\s+of\s+(?:usage\s+)?credits?\b|\binsufficient\s+(?:credits?|funds?|balance)\b`,
     String.raw`\bcredit\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|empty|zero)\b|\bno\s+(?:remaining\s+)?(?:usage\s+)?credits?\b`,
-    String.raw`\badd\s+a\s+payment\s+method\b|\bpayment\s+required\b|\b(?:http(?:\/\d(?:\.\d)?)?|status(?:\s+code)?|error(?:\s+code)?|code)\s*[:=]?\s*402\b`,
+    String.raw`\badd\s+a\s+payment\s+method\b|\bpayment\s+required\b`,
     String.raw`\bbilling\s+(?:hard\s+)?limit\s+(?:reached|exceeded|hit)\b|\bbilling\s+(?:not\s+active|inactive|disabled|suspended|past\s+due|required)\b`,
     String.raw`\baccount\s+(?:is\s+)?(?:out\s+of\s+credits?|over\s+budget|suspended\s+for\s+billing)\b`,
   ].join("|"),
@@ -333,6 +368,8 @@ const QUOTA_FAILURE_RE = new RegExp(
 );
 
 const MAX_ERROR_CAUSE_DEPTH = 4;
+const MAX_JSON_SCAN_CHARS = 8192;
+const MAX_EMBEDDED_JSON_OBJECTS = 4;
 
 interface ErrorChainResult {
   nodes: unknown[];
@@ -363,11 +400,69 @@ function collectErrorChain(error: unknown): ErrorChainResult {
   return { nodes, truncated: false };
 }
 
+function extractEmbeddedJsonObjects(text: string): Record<string, unknown>[] {
+  const objects: Record<string, unknown>[] = [];
+  const limit = Math.min(text.length, MAX_JSON_SCAN_CHARS);
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < limit && objects.length < MAX_EMBEDDED_JSON_OBJECTS; i++) {
+    const ch = text[i];
+    if (depth > 0) {
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (ch === "{") {
+        depth += 1;
+        continue;
+      }
+      if (ch === "}") {
+        depth -= 1;
+        if (depth === 0 && start !== -1) {
+          try {
+            const parsed = asRecord(JSON.parse(text.slice(start, i + 1)));
+            if (parsed !== null) objects.push(parsed);
+          } catch {
+            // Malformed or partial JSON falls back to regex checks.
+          }
+          start = -1;
+        }
+      }
+      continue;
+    }
+    if (ch === "{") {
+      depth = 1;
+      start = i;
+      inString = false;
+      escaped = false;
+    }
+  }
+  return objects;
+}
+
+function parseHttpStatus(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d{3}$/.test(trimmed)) return Number(trimmed);
+  }
+  return null;
+}
+
 function extractStatuses(node: unknown): number[] {
   const record = asRecord(node);
   if (record === null) return [];
   const response = asRecord(record.response);
   const nestedError = asRecord(record.error);
+  const responseError = asRecord(response?.error);
   const candidates = [
     record.status,
     record.statusCode,
@@ -376,10 +471,14 @@ function extractStatuses(node: unknown): number[] {
     response?.statusCode,
     nestedError?.status,
     nestedError?.statusCode,
+    nestedError?.httpStatus,
+    responseError?.status,
+    responseError?.statusCode,
   ];
   const statuses: number[] = [];
   for (const candidate of candidates) {
-    if (typeof candidate === "number" && Number.isFinite(candidate)) statuses.push(candidate);
+    const parsed = parseHttpStatus(candidate);
+    if (parsed !== null) statuses.push(parsed);
   }
   return statuses;
 }
@@ -387,15 +486,21 @@ function extractStatuses(node: unknown): number[] {
 function extractCodes(node: unknown): string[] {
   const record = asRecord(node);
   if (record === null) return [];
+  const response = asRecord(record.response);
   const nestedError = asRecord(record.error);
+  const responseError = asRecord(response?.error);
   const candidates = [
     record.code,
     record.errorCode,
     record.type,
     record.reason,
     nestedError?.code,
+    nestedError?.errorCode,
     nestedError?.type,
+    nestedError?.reason,
     nestedError?.status,
+    responseError?.code,
+    responseError?.type,
   ];
   const codes: string[] = [];
   for (const candidate of candidates) {
@@ -415,6 +520,14 @@ function extractMessage(node: unknown): string {
   return String(node);
 }
 
+function extractStructuredMessages(record: Record<string, unknown>): string[] {
+  const messages: string[] = [];
+  if (typeof record.message === "string") messages.push(record.message);
+  const nestedError = asRecord(record.error);
+  if (nestedError !== null && typeof nestedError.message === "string") messages.push(nestedError.message);
+  return messages;
+}
+
 /**
  * True only when the helper failed for explicit pool exhaustion, billing, or
  * rate limiting. Authentication, authorization, and tool-permission failures
@@ -425,18 +538,34 @@ export function isSummarizerQuotaFailure(error: unknown): boolean {
   // Fail closed when the cause chain extends beyond MAX_ERROR_CAUSE_DEPTH so a
   // deeper terminal auth/permission error can never be masked by a quota wrapper.
   if (truncated) return false;
-  // Pass 1: terminal errors anywhere in the cause chain always win.
-  for (const node of nodes) {
-    if (node instanceof TerminalSummarizerError) return false;
-    if (extractStatuses(node).some((status) => status === 401 || status === 403)) return false;
-    if (extractCodes(node).some((code) => TERMINAL_ERROR_CODES.has(code))) return false;
-    if (AUTH_OR_PERMISSION_RE.test(extractMessage(node))) return false;
+  const inspected = nodes.map((node) => {
+    const message = extractMessage(node);
+    const embedded = extractEmbeddedJsonObjects(message);
+    return {
+      node,
+      message,
+      structured: [node, ...embedded],
+      embeddedMessages: embedded.flatMap(extractStructuredMessages),
+    };
+  });
+  // Pass 1: terminal errors anywhere in the cause chain or embedded JSON always win.
+  for (const entry of inspected) {
+    if (entry.node instanceof TerminalSummarizerError) return false;
+    for (const item of entry.structured) {
+      if (extractStatuses(item).some((status) => status === 401 || status === 403)) return false;
+      if (extractCodes(item).some((code) => TERMINAL_ERROR_CODES.has(code))) return false;
+    }
+    if (AUTH_OR_PERMISSION_RE.test(entry.message)) return false;
+    if (entry.embeddedMessages.some((msg) => AUTH_OR_PERMISSION_RE.test(msg))) return false;
   }
   // Pass 2: explicit quota/billing/rate-limit status, code, or exhaustion phrase.
-  for (const node of nodes) {
-    if (extractStatuses(node).some((status) => status === 429 || status === 402)) return true;
-    if (extractCodes(node).some((code) => QUOTA_ERROR_CODES.has(code))) return true;
-    if (QUOTA_FAILURE_RE.test(extractMessage(node))) return true;
+  for (const entry of inspected) {
+    for (const item of entry.structured) {
+      if (extractStatuses(item).some((status) => status === 429 || status === 402)) return true;
+      if (extractCodes(item).some((code) => QUOTA_ERROR_CODES.has(code))) return true;
+    }
+    if (QUOTA_FAILURE_RE.test(entry.message)) return true;
+    if (entry.embeddedMessages.some((msg) => QUOTA_FAILURE_RE.test(msg))) return true;
   }
   return false;
 }

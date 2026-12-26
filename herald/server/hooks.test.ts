@@ -789,6 +789,27 @@ describe("registerHooks", () => {
       expect(publish.mock.calls.map((c) => c[1].summary.status)).toEqual(["failed"]);
     }
   });
+
+  it("suppresses invalid-primary completion cards when the agent is already running again", async () => {
+    const config: HeraldConfig = {
+      ...DEFAULT_CONFIG,
+      summarizer: { ...DEFAULT_CONFIG.summarizer, provider: "", fallbackProviders: [] },
+      announce: { ...DEFAULT_CONFIG.announce, finished: true },
+    };
+    const running = setup({ isRunning: vi.fn(async () => true) }, config);
+    await running.emit("agent.turn.after", { agent, turnId: "t1", outcome: { kind: "completed" }, timeline });
+    await settle();
+    expect(running.store.get("a1")).toBeNull();
+    expect(running.publish).not.toHaveBeenCalled();
+    expect(running.summarize).not.toHaveBeenCalled();
+
+    const idle = setup({ isRunning: vi.fn(async () => false) }, config);
+    await idle.emit("agent.turn.after", { agent, turnId: "t2", outcome: { kind: "completed" }, timeline });
+    await settle();
+    expect(idle.store.get("a1")?.summary.status).toBe("failed");
+    expect(idle.publish.mock.calls.map((c) => c[1].summary.status)).toEqual(["failed"]);
+    expect(idle.summarize).not.toHaveBeenCalled();
+  });
 });
 
 describe("reading the turn that ended", () => {

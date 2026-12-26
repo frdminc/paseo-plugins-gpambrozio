@@ -17,7 +17,7 @@ import {
   writeConfig,
   type HeraldConfig,
 } from "../shared/herald";
-import { readHeraldConfig, writeHeraldConfig } from "./config";
+import { formatBoundedIssue, readHeraldConfig, writeHeraldConfig } from "./config";
 import { pluginDir } from "./data-dir";
 import { registerHooks } from "./hooks";
 import type { AgentPermissionRequest, AgentTimelineItem, PaseoApi } from "./host-types";
@@ -113,6 +113,22 @@ describe("readHeraldConfig", () => {
         label: "invalid primary paired with malformed fallbacks and __proto__ key",
         raw: '{"__proto__":{"heraldPolluted":true},"summarizer":{"provider":"claude-haiku","fallbackProviders":"bad"},"announce":{"question":true,"plan":true,"permission":false,"finished":false,"error":true},"cleanup":{"deleteHelpers":false}}',
       },
+      {
+        label: "invalid primary paired with invalid timeoutMs",
+        raw: JSON.stringify({
+          summarizer: { provider: "claude-haiku", timeoutMs: 9999, fallbackProviders: ["codex/gpt-5.1-codex-mini"] },
+          announce: { question: true, plan: true, permission: false, finished: false, error: true },
+          cleanup: { deleteHelpers: false },
+        }),
+      },
+      {
+        label: "non-object summarizer",
+        raw: JSON.stringify({
+          summarizer: "bad",
+          announce: { question: true, plan: true, permission: false, finished: false, error: true },
+          cleanup: { deleteHelpers: false },
+        }),
+      },
     ];
 
     for (const testCase of cases) {
@@ -122,6 +138,7 @@ describe("readHeraldConfig", () => {
         const loaded = await readHeraldConfig();
         expect(loaded.summarizer.provider, testCase.label).toBe("");
         expect(loaded.summarizer.fallbackProviders, testCase.label).toEqual([]);
+        expect(loaded.summarizer.timeoutMs, testCase.label).toBe(DEFAULT_CONFIG.summarizer.timeoutMs);
         expect(loaded.announce.finished, testCase.label).toBe(false);
         expect(loaded.announce.permission, testCase.label).toBe(false);
         expect(loaded.cleanup.deleteHelpers, testCase.label).toBe(false);
@@ -219,6 +236,20 @@ describe("readHeraldConfig", () => {
     } finally {
       warned.mockRestore();
     }
+  });
+
+  it("scrubs Unicode line separators and C1 controls directly in formatBoundedIssue", () => {
+    const formatted = formatBoundedIssue({
+      issues: [
+        {
+          path: ["summarizer", "provider"],
+          message: `bad\r\nline\u2028sep\u2029next\u0085c1\u009b\u0007 ${"x".repeat(220)}`,
+        },
+      ],
+    });
+    expect(formatted).not.toMatch(/[\r\n\u0000-\u001f\u007f-\u009f\u2028\u2029]/);
+    expect(formatted.length).toBeLessThanOrEqual(160);
+    expect(formatted.endsWith("…")).toBe(true);
   });
 
   it("loads valid fallbackProviders including model ids containing slashes", async () => {
