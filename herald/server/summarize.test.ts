@@ -262,6 +262,8 @@ describe("isSummarizerQuotaFailure", () => {
     expect(isSummarizerQuotaFailure(new Error("Rate limit exceeded for {user_id}"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("Rate limit exceeded for {forbidden}"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("Rate limit exceeded for {invalid_api_key}"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error('{"status":429,"message":"invalid_api_key-policy"}'))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error('{"status":429,"message":"my_invalid_api_key"}'))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("429 Too Many Requests: 403 requests/min exceeded"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("You've hit your weekly limit (403 credits used)"))).toBe(true);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { status: 429 }))).toBe(true);
@@ -314,6 +316,16 @@ describe("isSummarizerQuotaFailure", () => {
     expect(isSummarizerQuotaFailure(new Error('invalid_api_key\n{"status":429}'))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error('{"status":429} API error: invalid_api_key'))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error('{"status":429,"message":"API\\nerror - invalid_api_key"}'))).toBe(false);
+    expect(
+      isSummarizerQuotaFailure(
+        new Error('{"status":429,"message":"API error - invalid_api_key\\nSee account settings for details."}'),
+      ),
+    ).toBe(false);
+    expect(
+      isSummarizerQuotaFailure(
+        new Error('{"status":429,"message":"Details:\\ninvalid_api_key (check account settings)"}'),
+      ),
+    ).toBe(false);
     expect(isSummarizerQuotaFailure(new Error(`${"\u001f ".repeat(4000)}x`))).toBe(false);
     expect(
       isSummarizerQuotaFailure({ error: { message: '{"message":"Request failed","metadata":{"status":429}}' } }),
@@ -568,6 +580,8 @@ describe("summarize", () => {
       '{"status":429}invalid_api_key',
       'prefix {"status":429} invalid_api_key',
       '{"status":429,"message":"API\\nerror - invalid_api_key"}',
+      '{"status":429,"message":"API error - invalid_api_key\\nSee account settings for details."}',
+      '{"status":429,"message":"Details:\\ninvalid_api_key (check account settings)"}',
       `Rate limit exceeded ${"x".repeat(8200)}`,
       '{}{}{}{}{"status":429}',
       '{"status":429}{}{}{}{}',
