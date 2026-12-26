@@ -357,7 +357,7 @@ const AUTH_OR_PERMISSION_RE = new RegExp(
       TERMINAL_KEY_START,
       TERMINAL_VALUE_END,
     ),
-    String.raw`^\s*(?:(?:(?:api|http|rpc|grpc|provider)\s+)?error[ \t]*[:\-][ \t]*|(?:401|403)[ \t]+)?(?:${TERMINAL_UNDERSCORE_CODES})(?:[ \t]*:|[ \t]+-[ \t]|[ \t]*$)`,
+    String.raw`(?:^[\s\u001f]*|\u001f\s*)(?:(?:(?:api|http|rpc|grpc|provider)[ \t]+)?error[ \t]*[:\-][ \t]*|(?:401|403)[ \t]+)?(?:${TERMINAL_UNDERSCORE_CODES})(?:[ \t]*:|[ \t]+-[ \t]|\s*(?:$|\u001f))`,
     String.raw`\b(?:unauthorized|unauthenticated|forbidden)\b`,
     String.raw`\bpermission(?:s)?\s+denied\b|\baccess\s+denied\b`,
     String.raw`\binsufficient\s+(?:permissions?|privileges?|scopes?|roles?|access)\b`,

@@ -261,6 +261,7 @@ describe("isSummarizerQuotaFailure", () => {
     expect(isSummarizerQuotaFailure(new Error('{"message":"Request failed","response":{"http_status":429}}'))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("Rate limit exceeded for {user_id}"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("Rate limit exceeded for {forbidden}"))).toBe(true);
+    expect(isSummarizerQuotaFailure(new Error("Rate limit exceeded for {invalid_api_key}"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("429 Too Many Requests: 403 requests/min exceeded"))).toBe(true);
     expect(isSummarizerQuotaFailure(new Error("You've hit your weekly limit (403 credits used)"))).toBe(true);
     expect(isSummarizerQuotaFailure(Object.assign(new Error("Request failed"), { status: 429 }))).toBe(true);
@@ -307,6 +308,12 @@ describe("isSummarizerQuotaFailure", () => {
     expect(isSummarizerQuotaFailure(new Error("status=429{suffix}"))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error('HTTP 403{"message":"rate limit exceeded"}'))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error('{"message":"rate limit exceeded"}HTTP 403'))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error('invalid_api_key{"status":429}'))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error('{"status":429}invalid_api_key'))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error('prefix {"status":429} invalid_api_key'))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error('invalid_api_key\n{"status":429}'))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error('{"status":429} API error: invalid_api_key'))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error(`${"\u001f ".repeat(4000)}x`))).toBe(false);
     expect(
       isSummarizerQuotaFailure({ error: { message: '{"message":"Request failed","metadata":{"status":429}}' } }),
     ).toBe(false);
@@ -556,6 +563,9 @@ describe("summarize", () => {
       'HTTP{"a":1}429',
       'HTTP 403{"message":"rate limit exceeded"}',
       '{"message":"rate limit exceeded"}HTTP 403',
+      'invalid_api_key{"status":429}',
+      '{"status":429}invalid_api_key',
+      'prefix {"status":429} invalid_api_key',
       `Rate limit exceeded ${"x".repeat(8200)}`,
       '{}{}{}{}{"status":429}',
       '{"status":429}{}{}{}{}',
@@ -588,6 +598,7 @@ describe("summarize", () => {
       '{"status":429,"message":"Too many requests","metadata":{"status":403}}',
       "Rate limit exceeded for {user_id}",
       "Rate limit exceeded for {forbidden}",
+      "Rate limit exceeded for {invalid_api_key}",
       "billing_hard_limit_reached",
       '{"code":"billing_hard_limit_reached"}',
       '{"status":429}',
