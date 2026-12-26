@@ -313,6 +313,7 @@ describe("isSummarizerQuotaFailure", () => {
     expect(isSummarizerQuotaFailure(new Error('prefix {"status":429} invalid_api_key'))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error('invalid_api_key\n{"status":429}'))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error('{"status":429} API error: invalid_api_key'))).toBe(false);
+    expect(isSummarizerQuotaFailure(new Error('{"status":429,"message":"API\\nerror - invalid_api_key"}'))).toBe(false);
     expect(isSummarizerQuotaFailure(new Error(`${"\u001f ".repeat(4000)}x`))).toBe(false);
     expect(
       isSummarizerQuotaFailure({ error: { message: '{"message":"Request failed","metadata":{"status":429}}' } }),
@@ -566,6 +567,7 @@ describe("summarize", () => {
       'invalid_api_key{"status":429}',
       '{"status":429}invalid_api_key',
       'prefix {"status":429} invalid_api_key',
+      '{"status":429,"message":"API\\nerror - invalid_api_key"}',
       `Rate limit exceeded ${"x".repeat(8200)}`,
       '{}{}{}{}{"status":429}',
       '{"status":429}{}{}{}{}',
