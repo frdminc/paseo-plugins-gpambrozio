@@ -7,6 +7,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Every version
 as `@gpambrozio/paseo-herald` and tagged here, so a version is something to install and a line to
 read before you move.
 
+## [0.9.1] — 2026-12-26
+
+### Changed
+
+- **Summary helpers retry configured fallback pools on quota or billing errors.** When the primary
+  summarizer hits a quota, rate-limit, or billing failure, Herald tries each `provider/model`
+  listed in `summarizer.fallbackProviders` in order before publishing `Summary failed` in the
+  timeline card. `summarizer.fallbackProviders` defaults to an empty list so operators opt in to
+  the alternate pools they have configured.
+
 ## [0.9.0] — 2026-12-13
 
 ### Changed

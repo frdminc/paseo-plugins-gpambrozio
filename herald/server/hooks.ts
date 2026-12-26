@@ -25,6 +25,7 @@ import type {
 
 import {
   announceKeyFor,
+  normalizeProviderModel,
   type AttentionEntry,
   type AttentionReason,
   type HeraldConfig,
@@ -248,6 +249,34 @@ export function registerHooks(server: PluginLifecycleRegistration, deps: HookDep
       return;
     }
     const paseo: PaseoApi = context.paseo;
+    if (normalizeProviderModel(config.summarizer.provider) === null) {
+      // Saved primary model is invalid/suppressed: do not spawn any helper or
+      // fall back to defaults/alternate pools.
+      const invalid: AttentionEntry = {
+        ...base,
+        summary: {
+          status: "failed",
+          error: 'Invalid summary model configured; expected "provider/model" format.',
+          fallback: fallbackSpeech(base),
+        },
+      };
+      if (reason === "finished") {
+        const generation = generationOf(agent.id);
+        void outran(agent.id, generation, paseo, true)
+          .then((stale) => {
+            if (stale) return;
+            deps.store.upsert(invalid);
+            void publish(paseo, invalid);
+          })
+          .catch((error: unknown) => {
+            console.error(`[herald] could not check liveness for agent ${agent.id}:`, error);
+          });
+        return;
+      }
+      deps.store.upsert(invalid);
+      void publish(paseo, invalid);
+      return;
+    }
     const pending: AttentionEntry = { ...base, summary: { status: "pending" } };
     deps.store.upsert(pending);
     void publish(paseo, pending);
@@ -281,6 +310,7 @@ export function registerHooks(server: PluginLifecycleRegistration, deps: HookDep
           {
             paseo,
             provider: config.summarizer.provider,
+            fallbackProviders: config.summarizer.fallbackProviders,
             timeoutMs: config.summarizer.timeoutMs,
             prompt: config.summarizer.prompt,
             deleteHelper: config.cleanup.deleteHelpers,

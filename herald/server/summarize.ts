@@ -13,7 +13,14 @@
  * deletes it outright when the config asks — see `server/cleanup.ts`.
  */
 import type { PaseoApi } from "./host-types";
-import { DEFAULT_SUMMARY_PROMPT, type AttentionReason, type PromptPlaceholder } from "../shared/herald";
+import {
+  DEFAULT_SUMMARIZER_FALLBACKS,
+  DEFAULT_SUMMARY_PROMPT,
+  MAX_SUMMARIZER_FALLBACKS,
+  normalizeProviderModel,
+  type AttentionReason,
+  type PromptPlaceholder,
+} from "../shared/herald";
 import { stripRefLines } from "../shared/ref-lines";
 import { HELPER_LABELS, deleteAgent } from "./cleanup";
 import { displayName, firstWords, plainText } from "./timeline";
@@ -38,6 +45,8 @@ export interface SummarizerDeps {
   paseo: PaseoApi;
   /** `provider/model`, as the SDK takes it. */
   provider: string;
+  /** Tried in order after quota or billing failures on `provider`. */
+  fallbackProviders?: readonly string[];
   timeoutMs: number;
   /** The user's prompt template. Blank or absent means the default one. */
   prompt?: string;
@@ -211,6 +220,480 @@ interface RetirableHelper {
  * fails. `archive` is true only where the daemon has not already done it:
  * `autoArchive` fires on a finished turn and on nothing else.
  */
+class TerminalSummarizerError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = "TerminalSummarizerError";
+  }
+}
+
+/** Single-line, control-character-free diagnostic text bounded to `maxChars`. */
+export function sanitizeDiagnostic(value: string, maxChars = 120): string {
+  const collapsed = value
+    .replace(/[\r\n\t\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, "")
+    .replace(/ {2,}/g, " ")
+    .trim();
+  if (maxChars <= 0) return "";
+  if (collapsed.length <= maxChars) return collapsed;
+  return `${collapsed.slice(0, maxChars - 1)}…`;
+}
+
+/**
+ * Validated, de-duplicated provider chain: primary first (strictly validated;
+ * never silently dropped), then up to `MAX_SUMMARIZER_FALLBACKS` valid fallbacks.
+ */
+export function summarizerProviderChain(primary: string, fallbacks: readonly string[] = []): string[] {
+  const normalizedPrimary = normalizeProviderModel(primary);
+  if (normalizedPrimary === null) {
+    throw new TerminalSummarizerError('Invalid primary summary model; expected "provider/model" format.');
+  }
+  const chain: string[] = [normalizedPrimary];
+  const seen = new Set<string>([normalizedPrimary]);
+  for (const candidate of fallbacks) {
+    if (chain.length >= 1 + MAX_SUMMARIZER_FALLBACKS) break;
+    const normalized = normalizeProviderModel(candidate);
+    if (normalized === null || seen.has(normalized)) continue;
+    seen.add(normalized);
+    chain.push(normalized);
+  }
+  return chain;
+}
+
+const TERMINAL_ERROR_CODES = new Set([
+  "authentication_error",
+  "unauthorized",
+  "unauthenticated",
+  "invalid_api_key",
+  "invalid_auth",
+  "auth_error",
+  "forbidden",
+  "permission_denied",
+  "access_denied",
+  "insufficient_permissions",
+  "insufficient_scope",
+  "tool_permission_denied",
+  "401",
+  "403",
+]);
+
+const QUOTA_ERROR_CODES = new Set([
+  "rate_limit_error",
+  "rate_limit_exceeded",
+  "rate_limited",
+  "too_many_requests",
+  "insufficient_quota",
+  "quota_exceeded",
+  "resource_exhausted",
+  "billing_hard_limit_reached",
+  "billing_not_active",
+  "credit_balance_too_low",
+  "payment_required",
+  "spend_limit_reached",
+  "usage_limit_exceeded",
+  "over_quota",
+  "429",
+  "402",
+]);
+
+const TERMINAL_UNDERSCORE_CODES = [
+  "authentication_error",
+  "invalid_api_key",
+  "invalid_auth",
+  "auth_error",
+  "permission_denied",
+  "access_denied",
+  "insufficient_permissions",
+  "insufficient_scope",
+  "tool_permission_denied",
+].join("|");
+
+const QUOTA_UNDERSCORE_CODES = [
+  "rate_limit_error",
+  "rate_limit_exceeded",
+  "rate_limited",
+  "too_many_requests",
+  "insufficient_quota",
+  "quota_exceeded",
+  "resource_exhausted",
+  "billing_hard_limit_reached",
+  "billing_not_active",
+  "credit_balance_too_low",
+  "payment_required",
+  "spend_limit_reached",
+  "usage_limit_exceeded",
+  "over_quota",
+].join("|");
+
+const MASKED_SPAN_SENTINEL = "\u001f";
+const KEY_START = String.raw`(?:^|[\s{,(\[])`;
+const VALUE_END = String.raw`(?=$|[\s,}\])!;:])`;
+const TERMINAL_KEY_START = String.raw`(?:^|[\s{,(\[\u001f])`;
+const TERMINAL_VALUE_END = String.raw`(?=$|[\s,}\])!;:\u001f])`;
+const STATUS_KEYS = String.raw`http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|http[ _-]?status|error(?:[ _-]?code)?|code`;
+const CODE_KEYS = String.raw`code|error(?:[ _-]?code)?|type|reason|status`;
+
+function quotedOrBare(inner: string): string {
+  return String.raw`(?:"(?:${inner})"|'(?:${inner})'|(?:${inner}))`;
+}
+
+function keyValuePattern(
+  keys: string,
+  values: string,
+  keyStart = KEY_START,
+  valueEnd = VALUE_END,
+): string {
+  return String.raw`${keyStart}${quotedOrBare(keys)}[ \t]*[:=][ \t]*${quotedOrBare(values)}${valueEnd}`;
+}
+
+const AUTH_OR_PERMISSION_RE = new RegExp(
+  [
+    keyValuePattern(STATUS_KEYS, "401|403", TERMINAL_KEY_START, TERMINAL_VALUE_END),
+    String.raw`${TERMINAL_KEY_START}(?:http(?:\/\d(?:\.\d)?)?|status(?:[ \t]+code)?|error(?:[ \t]+code)?)[ \t]+(?:401|403)${TERMINAL_VALUE_END}`,
+    String.raw`\b(?:401\s+unauthorized|403\s+forbidden)\b`,
+    keyValuePattern(
+      CODE_KEYS,
+      `${TERMINAL_UNDERSCORE_CODES}|unauthorized|unauthenticated|forbidden`,
+      TERMINAL_KEY_START,
+      TERMINAL_VALUE_END,
+    ),
+    String.raw`(?:^|[^a-z0-9_-])(?:${TERMINAL_UNDERSCORE_CODES})(?=$|[^a-z0-9_-])`,
+    String.raw`\b(?:unauthorized|unauthenticated|forbidden)\b`,
+    String.raw`\bpermission(?:s)?\s+denied\b|\baccess\s+denied\b`,
+    String.raw`\binsufficient\s+(?:permissions?|privileges?|scopes?|roles?|access)\b`,
+    String.raw`\b(?:invalid|missing|expired|revoked)\s+(?:api[\s-]+key|token|credentials?|auth(?:entication)?)\b`,
+    String.raw`\bapi[\s-]+key\s+(?:is\s+)?(?:invalid|expired|revoked|missing)\b`,
+    String.raw`\b(?:authentication|authorization)\s+(?:failed|error|required)\b`,
+    String.raw`\bnot\s+(?:authorized|permitted)\b|\bfailed\s+to\s+authenticate\b`,
+    String.raw`\btried\s+to\s+use\s+a\s+tool\b`,
+  ].join("|"),
+  "i",
+);
+
+const QUOTA_FAILURE_RE = new RegExp(
+  [
+    String.raw`\b429\s+too\s+many\s+requests\b|\btoo\s+many\s+requests\b`,
+    keyValuePattern(STATUS_KEYS, "429|402"),
+    String.raw`${KEY_START}(?:http(?:\/\d(?:\.\d)?)?|status(?:[ \t]+code)?|error(?:[ \t]+code)?)[ \t]+(?:429|402)${VALUE_END}`,
+    keyValuePattern(CODE_KEYS, QUOTA_UNDERSCORE_CODES),
+    String.raw`^\s*(?:(?:(?:api|http|rpc|grpc|provider)\s+)?error[ \t]*[:\-][ \t]*|(?:429|402)[ \t]+)?(?:${QUOTA_UNDERSCORE_CODES})(?:[ \t]*:|[ \t]+-[ \t]|[ \t]*$)`,
+    String.raw`\bresource[\s-]+exhausted\b`,
+    String.raw`\brate[\s-]+limited\b|\brate[\s-]+limit[\s-]+(?:exceeded|reached|hit|error)\b`,
+    String.raw`\b(?:hit|reached|exceeded|over)\s+(?:(?:your|the)\s+)?rate[\s-]+limits?\b`,
+    String.raw`\b(?:weekly|daily|monthly|hourly|usage|spend|spending|credit)\s+limit\s+(?:reached|exceeded|hit)\b`,
+    String.raw`\b(?:hit|reached|exceeded|over)\s+(?:(?:your|the)\s+)?(?:weekly|daily|monthly|hourly|usage|spend|spending|credit)\s+limit\b`,
+    String.raw`\bspend[\s-]+cap\s+(?:reached|exceeded|hit)\b|\b(?:hit|reached|exceeded|over)\s+(?:(?:your|the)\s+)?spend[\s-]+cap\b`,
+    String.raw`\b(?:quota\s+(?:exceeded|exhausted|depleted|reached)|exceeded\s+(?:your\s+)?(?:current\s+)?quota|over[\s-]+quota|out\s+of\s+quota|insufficient[\s-]+quota)\b`,
+    String.raw`\bout\s+of\s+(?:usage\s+)?credits?\b|\binsufficient\s+(?:credits?|funds?|balance)\b`,
+    String.raw`\bcredit\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|empty|zero)\b|\bno\s+(?:remaining\s+)?(?:usage\s+)?credits?\b`,
+    String.raw`\badd\s+a\s+payment\s+method\b|\bpayment\s+required\b`,
+    String.raw`\bbilling\s+(?:hard\s+)?limit\s+(?:reached|exceeded|hit)\b|\bbilling\s+(?:not\s+active|inactive|disabled|suspended|past\s+due|required)\b`,
+    String.raw`\baccount\s+(?:is\s+)?(?:out\s+of\s+credits?|over\s+budget|suspended\s+for\s+billing)\b`,
+  ].join("|"),
+  "i",
+);
+
+const MAX_ERROR_CAUSE_DEPTH = 4;
+const MAX_CLASSIFY_MESSAGE_CHARS = 8192;
+const MAX_JSON_SCAN_CHARS = MAX_CLASSIFY_MESSAGE_CHARS;
+const MAX_EMBEDDED_JSON_OBJECTS = 4;
+const MAX_TEXT_SCANS_PER_NODE = 8;
+
+interface ErrorChainResult {
+  nodes: unknown[];
+  truncated: boolean;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function collectErrorChain(error: unknown): ErrorChainResult {
+  const nodes: unknown[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current !== undefined && current !== null) {
+    if (typeof current === "object") {
+      if (seen.has(current)) return { nodes, truncated: false };
+      seen.add(current);
+    }
+    if (nodes.length >= MAX_ERROR_CAUSE_DEPTH) {
+      return { nodes, truncated: true };
+    }
+    nodes.push(current);
+    current = asRecord(current)?.cause;
+  }
+  return { nodes, truncated: false };
+}
+
+interface EmbeddedJsonScan {
+  objects: Record<string, unknown>[];
+  remainingText: string;
+  truncated: boolean;
+}
+
+const SIMPLE_PLACEHOLDER_RE = /^\{[A-Za-z0-9._-]+\}$/;
+
+function extractEmbeddedJsonObjects(text: string, maxObjects = MAX_EMBEDDED_JSON_OBJECTS): EmbeddedJsonScan {
+  if (maxObjects <= 0) {
+    return text.includes("{")
+      ? { objects: [], remainingText: "", truncated: true }
+      : { objects: [], remainingText: text, truncated: false };
+  }
+  const objects: Record<string, unknown>[] = [];
+  const replacedSpans: Array<[number, number]> = [];
+  const limit = Math.min(text.length, MAX_JSON_SCAN_CHARS);
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < limit; i++) {
+    const ch = text[i];
+    if (depth > 0) {
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (ch === "{") {
+        depth += 1;
+        continue;
+      }
+      if (ch === "}") {
+        depth -= 1;
+        if (depth === 0 && start !== -1) {
+          const span = text.slice(start, i + 1);
+          try {
+            const parsed = asRecord(JSON.parse(span));
+            if (parsed === null) {
+              return { objects, remainingText: "", truncated: true };
+            }
+            objects.push(parsed);
+            replacedSpans.push([start, i + 1]);
+            if (objects.length >= maxObjects) {
+              if (text.indexOf("{", i + 1) !== -1) {
+                return { objects, remainingText: "", truncated: true };
+              }
+              start = -1;
+              break;
+            }
+          } catch {
+            // Fail closed on ambiguous/malformed object-shaped spans so metadata
+            // inside invalid JSON cannot leak into raw field regexes; allow only
+            // benign single-token placeholders like `{user_id}` or `{model}`,
+            // masked as opaque sentinels without consuming `maxObjects`.
+            if (!SIMPLE_PLACEHOLDER_RE.test(span)) {
+              return { objects, remainingText: "", truncated: true };
+            }
+            replacedSpans.push([start, i + 1]);
+          }
+          start = -1;
+        }
+      }
+      continue;
+    }
+    if (ch === "{") {
+      depth = 1;
+      start = i;
+      inString = false;
+      escaped = false;
+    }
+  }
+  if (depth > 0) {
+    return { objects, remainingText: "", truncated: true };
+  }
+  if (replacedSpans.length === 0) {
+    return { objects, remainingText: text, truncated: false };
+  }
+  const parts: string[] = [];
+  let offset = 0;
+  for (const [spanStart, spanEnd] of replacedSpans) {
+    if (spanStart > offset) parts.push(text.slice(offset, spanStart));
+    parts.push(MASKED_SPAN_SENTINEL);
+    offset = spanEnd;
+  }
+  if (offset < text.length) parts.push(text.slice(offset));
+  return { objects, remainingText: parts.join(""), truncated: false };
+}
+
+function parseHttpStatus(value: unknown): number | null {
+  if (typeof value === "number" && Number.isInteger(value)) return value;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d{3}$/.test(trimmed)) return Number(trimmed);
+  }
+  return null;
+}
+
+function recognizedEnvelopes(node: unknown): Record<string, unknown>[] {
+  const record = asRecord(node);
+  if (record === null) return [];
+  const envelopes: Record<string, unknown>[] = [record];
+  const response = asRecord(record.response);
+  if (response !== null) envelopes.push(response);
+  const nestedError = asRecord(record.error);
+  if (nestedError !== null) envelopes.push(nestedError);
+  const responseError = asRecord(response?.error);
+  if (responseError !== null) envelopes.push(responseError);
+  return envelopes;
+}
+
+function extractStatuses(node: unknown): number[] {
+  const statuses: number[] = [];
+  for (const env of recognizedEnvelopes(node)) {
+    const candidates = [
+      env.status,
+      env.statusCode,
+      env.status_code,
+      env["status-code"],
+      env.httpStatus,
+      env.http_status,
+      env["http-status"],
+      env.http,
+      env.code,
+      env.errorCode,
+      env.error_code,
+      env["error-code"],
+      env.error,
+    ];
+    for (const candidate of candidates) {
+      const parsed = parseHttpStatus(candidate);
+      if (parsed !== null) statuses.push(parsed);
+    }
+  }
+  return statuses;
+}
+
+function extractCodes(node: unknown): string[] {
+  const codes: string[] = [];
+  for (const env of recognizedEnvelopes(node)) {
+    const candidates = [
+      env.code,
+      env.errorCode,
+      env.error_code,
+      env["error-code"],
+      env.type,
+      env.reason,
+      env.status,
+      env.error,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === "string") {
+        const normalized = candidate.trim().toLowerCase();
+        if (normalized !== "") codes.push(normalized);
+      }
+    }
+  }
+  return codes;
+}
+
+function extractMessage(node: unknown): string {
+  if (node instanceof Error) return node.message;
+  if (typeof node === "string") return node;
+  const record = asRecord(node);
+  if (record !== null && typeof record.message === "string") return record.message;
+  return String(node);
+}
+
+function extractNestedStructuredMessages(record: Record<string, unknown>): string[] {
+  const messages: string[] = [];
+  if (typeof record.error === "string") {
+    messages.push(record.error);
+  } else {
+    const nestedError = asRecord(record.error);
+    if (nestedError !== null && typeof nestedError.message === "string") messages.push(nestedError.message);
+  }
+  const response = asRecord(record.response);
+  if (response !== null) {
+    if (typeof response.message === "string") messages.push(response.message);
+    if (typeof response.error === "string") {
+      messages.push(response.error);
+    } else {
+      const responseError = asRecord(response.error);
+      if (responseError !== null && typeof responseError.message === "string") messages.push(responseError.message);
+    }
+  }
+  return messages;
+}
+
+function extractStructuredMessages(record: Record<string, unknown>): string[] {
+  const messages: string[] = [];
+  if (typeof record.message === "string") messages.push(record.message);
+  messages.push(...extractNestedStructuredMessages(record));
+  return messages;
+}
+
+/**
+ * True only when the helper failed for explicit pool exhaustion, billing, or
+ * rate limiting. Authentication, authorization, and tool-permission failures
+ * are always terminal (never retried on another pool). Fails closed when the
+ * cause chain, message length, embedded JSON count, or per-node text scans
+ * exceed their bounds.
+ */
+export function isSummarizerQuotaFailure(error: unknown): boolean {
+  const { nodes, truncated } = collectErrorChain(error);
+  // Fail closed when the cause chain extends beyond MAX_ERROR_CAUSE_DEPTH so a
+  // deeper terminal auth/permission error can never be masked by a quota wrapper.
+  if (truncated) return false;
+  const inspected: Array<{
+    node: unknown;
+    structured: unknown[];
+    textsToMatch: string[];
+  }> = [];
+  for (const node of nodes) {
+    const nodeRecord = asRecord(node);
+    const pendingTexts: string[] = [
+      extractMessage(node),
+      ...(nodeRecord === null ? [] : extractNestedStructuredMessages(nodeRecord)),
+    ];
+    const structured: unknown[] = [node];
+    const textsToMatch: string[] = [];
+    let parsedCount = 0;
+    let scannedCount = 0;
+    while (pendingTexts.length > 0) {
+      if (scannedCount >= MAX_TEXT_SCANS_PER_NODE) return false;
+      const text = pendingTexts.shift();
+      if (text === undefined) break;
+      scannedCount += 1;
+      if (text.length > MAX_CLASSIFY_MESSAGE_CHARS) return false;
+      const extracted = extractEmbeddedJsonObjects(text, MAX_EMBEDDED_JSON_OBJECTS - parsedCount);
+      if (extracted.truncated) return false;
+      parsedCount += extracted.objects.length;
+      textsToMatch.push(extracted.remainingText);
+      for (const obj of extracted.objects) {
+        structured.push(obj);
+        pendingTexts.push(...extractStructuredMessages(obj));
+      }
+    }
+    inspected.push({ node, structured, textsToMatch });
+  }
+  // Pass 1: terminal errors anywhere in the cause chain or embedded JSON always win.
+  for (const entry of inspected) {
+    if (entry.node instanceof TerminalSummarizerError) return false;
+    for (const item of entry.structured) {
+      if (extractStatuses(item).some((status) => status === 401 || status === 403)) return false;
+      if (extractCodes(item).some((code) => TERMINAL_ERROR_CODES.has(code))) return false;
+    }
+    if (entry.textsToMatch.some((text) => AUTH_OR_PERMISSION_RE.test(text))) return false;
+  }
+  // Pass 2: explicit quota/billing/rate-limit status, code, or exhaustion phrase.
+  for (const entry of inspected) {
+    for (const item of entry.structured) {
+      if (extractStatuses(item).some((status) => status === 429 || status === 402)) return true;
+      if (extractCodes(item).some((code) => QUOTA_ERROR_CODES.has(code))) return true;
+    }
+    if (entry.textsToMatch.some((text) => QUOTA_FAILURE_RE.test(text))) return true;
+  }
+  return false;
+}
+
 async function retire(helper: RetirableHelper, deps: SummarizerDeps, archive: boolean): Promise<void> {
   if (deps.deleteHelper === true) {
     try {
@@ -223,13 +706,17 @@ async function retire(helper: RetirableHelper, deps: SummarizerDeps, archive: bo
   if (archive) await helper.archive().catch(() => {});
 }
 
-export async function summarize(request: SummaryRequest, deps: SummarizerDeps): Promise<Summary> {
+async function summarizeWithProvider(
+  request: SummaryRequest,
+  deps: SummarizerDeps,
+  provider: string,
+): Promise<Summary> {
   if (request.agent.workspaceId === null) {
-    throw new Error("The agent has no workspace, so there is nowhere to place a summary helper.");
+    throw new TerminalSummarizerError("The agent has no workspace, so there is nowhere to place a summary helper.");
   }
   const workspace = deps.paseo.workspaces.ref(request.agent.workspaceId);
   const helper = await workspace.agents.create({
-    config: { provider: deps.provider },
+    config: { provider },
     parent: request.agent.id,
     title: HELPER_TITLE,
     autoArchive: true,
@@ -237,27 +724,34 @@ export async function summarize(request: SummaryRequest, deps: SummarizerDeps): 
     prompt: buildPrompt(request, deps.prompt),
     labels: HELPER_LABELS,
   });
-  deps.onHelperCreated?.(helper.id);
   try {
+    deps.onHelperCreated?.(helper.id);
     const result = await helper.waitForFinish(deps.timeoutMs);
     if (result.status === "permission") {
       // The prompt forbids tools; a helper that asks anyway is answered so it
       // does not sit in the subagent track waiting forever, then given up on.
       const pending = result.final?.pendingPermissions ?? [];
-      await Promise.all(
-        pending.map((request) =>
-          helper.respondToPermission({
-            requestId: request.id,
-            response: { behavior: "deny", message: "Herald summaries must not use tools.", interrupt: true },
-          }),
-        ),
-      );
-      throw new Error("The summary agent tried to use a tool.");
+      try {
+        await Promise.all(
+          pending.map((request) =>
+            helper.respondToPermission({
+              requestId: request.id,
+              response: { behavior: "deny", message: "Herald summaries must not use tools.", interrupt: true },
+            }),
+          ),
+        );
+      } catch (denyError) {
+        throw new TerminalSummarizerError(
+          denyError instanceof Error ? denyError.message : String(denyError),
+          denyError,
+        );
+      }
+      throw new TerminalSummarizerError("The summary agent tried to use a tool.");
     }
     if (result.status !== "idle") {
       throw new Error(result.error ?? `The summary agent ended with status ${result.status}.`);
     }
-    const summary = { text: parseSummaryText(result.lastMessage), model: deps.provider };
+    const summary = { text: parseSummaryText(result.lastMessage), model: provider };
     // The turn finished, so autoArchive has it; only a delete is left to do.
     void retire(helper, deps, false);
     return summary;
@@ -267,4 +761,27 @@ export async function summarize(request: SummaryRequest, deps: SummarizerDeps): 
     void retire(helper, deps, true);
     throw error;
   }
+}
+
+export async function summarize(request: SummaryRequest, deps: SummarizerDeps): Promise<Summary> {
+  const chain = summarizerProviderChain(deps.provider, deps.fallbackProviders ?? DEFAULT_SUMMARIZER_FALLBACKS);
+  let lastError: unknown;
+  for (let index = 0; index < chain.length; index++) {
+    const provider = chain[index];
+    if (provider === undefined) break;
+    try {
+      return await summarizeWithProvider(request, deps, provider);
+    } catch (error) {
+      lastError = error;
+      const nextProvider = chain[index + 1];
+      if (nextProvider === undefined || !isSummarizerQuotaFailure(error)) {
+        throw error;
+      }
+      const detail = sanitizeDiagnostic(error instanceof Error ? error.message : String(error), 120);
+      console.warn(
+        `[herald] summary on ${sanitizeDiagnostic(provider, 80)} hit quota or billing (${detail}); trying ${sanitizeDiagnostic(nextProvider, 80)}`,
+      );
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }

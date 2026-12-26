@@ -39,6 +39,7 @@ import {
   type SpeechSettings,
 } from "../shared/settings";
 import { getAnnouncer, mirrorSettings } from "./announcer";
+import { ConfigSaveTracker, SUMMARY_MODEL_REPAIR_HINT, needsSummaryModelRepair } from "./config-state";
 import {
   kokoroSourceLabel,
   kokoroVoiceHint,
@@ -172,13 +173,14 @@ export function HeraldSettingsScreen(props: PluginSurfaceProps) {
   );
 
   // ---- daemon config ------------------------------------------------------
+  const configTracker = useMemo(() => new ConfigSaveTracker(), []);
   const [config, setConfig] = useState<HeraldConfig | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     read({})
       .then((loaded) => {
-        if (!cancelled) setConfig(loaded);
+        if (!cancelled) setConfig(configTracker.loaded(loaded));
       })
       .catch((caught: unknown) => {
         if (!cancelled) setConfigError(errorText(caught));
@@ -186,20 +188,20 @@ export function HeraldSettingsScreen(props: PluginSurfaceProps) {
     return () => {
       cancelled = true;
     };
-  }, [read]);
+  }, [read, configTracker]);
 
   const saveConfig = useCallback(
     async function saveConfig(next: HeraldConfig) {
-      setConfig(next);
-      try {
-        setConfig(await write(next));
+      const result = await configTracker.save(next, write, setConfig);
+      if (result.stale) return;
+      if (result.ok) {
         setConfigError(null);
-      } catch (caught) {
-        setConfigError(errorText(caught));
-        toast.error(errorText(caught));
+      } else {
+        setConfigError(result.error);
+        toast.error(result.error);
       }
     },
-    [write, toast],
+    [write, toast, configTracker],
   );
 
   const [models, setModels] = useState<PickerOption[]>([]);
@@ -237,11 +239,15 @@ export function HeraldSettingsScreen(props: PluginSurfaceProps) {
     return [{ label: current, value: current, detail: "typed in" }, ...models];
   }, [models, config]);
 
+  const needsModelRepair = needsSummaryModelRepair(config);
+  const configEditsDisabled = config === null || needsModelRepair;
+
   const styles = useMemo(
     () => ({
       screen: { flex: 1, backgroundColor: theme.colors.surface0 },
       content: { padding: layout.compact ? 12 : 20, gap: 16 },
       note: { color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 },
+      warning: { color: theme.colors.statusWarning, fontSize: 13 },
       error: { color: theme.colors.statusDanger, fontSize: 13 },
     }),
     [theme, layout.compact],
@@ -413,6 +419,7 @@ export function HeraldSettingsScreen(props: PluginSurfaceProps) {
             theme={theme}
             compact={layout.compact}
           />
+          {needsModelRepair ? <Text style={styles.warning}>{SUMMARY_MODEL_REPAIR_HINT}</Text> : null}
         </SettingsSection>
         <SettingsSection
           title="Prompt"
@@ -428,7 +435,7 @@ export function HeraldSettingsScreen(props: PluginSurfaceProps) {
             label="Summary prompt"
             hint="Opens the prompt for editing, with the list of placeholders Herald fills in."
             value={config?.summarizer.prompt ?? ""}
-            disabled={config === null}
+            disabled={configEditsDisabled}
             onSave={(next) => {
               if (config !== null) void saveConfig({ ...config, summarizer: { ...config.summarizer, prompt: next } });
             }}
@@ -450,7 +457,7 @@ export function HeraldSettingsScreen(props: PluginSurfaceProps) {
             label="Delete the helper when it is done"
             hint="Off keeps every helper session, so you can read what it was asked and what it answered."
             value={config?.cleanup.deleteHelpers ?? true}
-            disabled={config === null}
+            disabled={configEditsDisabled}
             onValueChange={(value) => {
               if (config !== null) void saveConfig({ ...config, cleanup: { ...config.cleanup, deleteHelpers: value } });
             }}
@@ -466,7 +473,7 @@ export function HeraldSettingsScreen(props: PluginSurfaceProps) {
               label={ANNOUNCE_LABELS[key].label}
               hint={ANNOUNCE_LABELS[key].hint}
               value={config?.announce[key] ?? true}
-              disabled={config === null}
+              disabled={configEditsDisabled}
               onValueChange={(value) => {
                 if (config !== null) void saveConfig({ ...config, announce: { ...config.announce, [key]: value } });
               }}
@@ -476,7 +483,7 @@ export function HeraldSettingsScreen(props: PluginSurfaceProps) {
             label="Agents started by another agent"
             hint="Subagents and FirstMate workers report to the agent that started them, and Paseo tells it when they finish, fail or need a permission, so you hear that agent instead. Off also silences what that agent is never told: their later turns you start yourself, and any started without a finish notification. On announces both."
             value={config?.subagents.announce ?? false}
-            disabled={config === null}
+            disabled={configEditsDisabled}
             onValueChange={(value) => {
               if (config !== null) void saveConfig({ ...config, subagents: { ...config.subagents, announce: value } });
             }}
