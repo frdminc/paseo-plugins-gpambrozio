@@ -647,6 +647,7 @@ function extractStructuredMessages(record: Record<string, unknown>): string[] {
   return messages;
 }
 
+const CALLER_NOT_FOUND_RE = /\bcaller\s+agent\b.*\bnot\s+found\b|\bunknown\s+agent\b/i;
 const TIMEOUT_FAILURE_RE = /\btimed?\s*out\b|\bstatus timeout\b|\bdeadline exceeded\b/i;
 const EMPTY_FAILURE_RE = /\breturned nothing\b/i;
 const UNAVAILABLE_FAILURE_RE =
@@ -707,6 +708,8 @@ function inspectErrorNodes(error: unknown): {
 export function classifySummarizerFailure(error: unknown): SummarizerFailureKind {
   const { nodes } = collectErrorChain(error);
   if (nodes.some((node) => node instanceof TerminalSummarizerError)) return "terminal";
+  const message = nodes.map(extractMessage).join(" ");
+  if (CALLER_NOT_FOUND_RE.test(message)) return "terminal";
 
   const parsed = inspectErrorNodes(error);
   if (parsed !== null) {
@@ -726,7 +729,6 @@ export function classifySummarizerFailure(error: unknown): SummarizerFailureKind
     }
   }
 
-  const message = nodes.map(extractMessage).join(" ");
   if (AUTH_OR_PERMISSION_RE.test(message)) return "auth";
   if (TIMEOUT_FAILURE_RE.test(message)) return "timeout";
   if (EMPTY_FAILURE_RE.test(message)) return "empty";

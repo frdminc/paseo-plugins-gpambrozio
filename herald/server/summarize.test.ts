@@ -1064,6 +1064,40 @@ describe("summarize", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
+  it("treats deleted caller agent errors as terminal without retrying fallbacks or cooling down providers", async () => {
+    const missingCaller = new Error("Caller agent c4504d16-319e-4c21-bb7a-63e452ebc77e not found");
+    expect(classifySummarizerFailure(missingCaller)).toBe("terminal");
+    expect(isRetryableSummarizerFailure(missingCaller)).toBe(false);
+    expect(classifySummarizerFailure(new Error("Unknown agent c4504d16-319e-4c21-bb7a-63e452ebc77e"))).toBe("terminal");
+
+    const create = vi.fn(async () => {
+      throw missingCaller;
+    });
+    const fetchImpl = vi.fn(async () => new Response("{}", { status: 200 }));
+    const onProviderFailure = vi.fn();
+    const health = new ProviderHealthTracker();
+    const recordFailure = vi.spyOn(health, "recordFailure");
+    const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+
+    await expect(
+      summarize(request, {
+        paseo,
+        provider: "codex/gpt-6-luna",
+        fallbackProviders: ["antigravity/gemini-4-carbon", "grok/grok-4.7-build-fast"],
+        openaiCompatibleFallback: { baseUrl: "http://127.0.0.1:4000", model: "gemini-free-lite" },
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        health,
+        onProviderFailure,
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow("Caller agent c4504d16-319e-4c21-bb7a-63e452ebc77e not found");
+
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(recordFailure).not.toHaveBeenCalled();
+    expect(onProviderFailure).not.toHaveBeenCalled();
+  });
+
   it("never calls openaiCompatibleFallback when a Paseo pool succeeds or on TerminalSummarizerError", async () => {
     const fetchImpl = vi.fn(async () => new Response("{}", { status: 200 }));
     const { paseo } = fakePaseo({
