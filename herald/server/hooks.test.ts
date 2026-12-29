@@ -689,15 +689,24 @@ describe("registerHooks", () => {
     }
   });
 
-  it("publishes a failed card without retrying on a 403 insufficient permissions error", async () => {
-    const create = vi.fn(async (_options: { config: { provider: string } }) => ({
-      id: "h1",
-      waitForFinish: vi.fn(async () => ({
-        status: "error" as const,
-        final: null,
-        error: "403 Forbidden: Insufficient permissions for this API key",
-        lastMessage: null,
-      })),
+  it("retries the configured fallback and logs AUTH_FAILURE on a 403 insufficient permissions error", async () => {
+    const create = vi.fn(async (options: { config: { provider: string } }) => ({
+      id: options.config.provider === "claude/claude-haiku-4-5" ? "h1" : "h2",
+      waitForFinish: vi.fn(async () =>
+        options.config.provider === "claude/claude-haiku-4-5"
+          ? {
+              status: "error" as const,
+              final: null,
+              error: "403 Forbidden: Insufficient permissions for this API key",
+              lastMessage: null,
+            }
+          : {
+              status: "idle" as const,
+              final: null,
+              error: null,
+              lastMessage: '{"speech":"Fallback after 403."}',
+            },
+      ),
       archive: vi.fn(async () => ({ archivedAt: "now" })),
       respondToPermission: vi.fn(async () => {}),
     }));
@@ -711,16 +720,21 @@ describe("registerHooks", () => {
       },
       cleanup: { deleteHelpers: false },
     };
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const { store, publish, emit } = setup({ paseo, summarize: vi.fn(realSummarize) }, config);
       await emit("agent.turn.after", { agent, turnId: "t1", outcome: { kind: "completed" }, timeline });
       await settle();
-      expect(create).toHaveBeenCalledTimes(1);
-      expect(store.get("a1")?.summary.status).toBe("failed");
-      expect(publish.mock.calls.map((c) => c[1].summary.status)).toEqual(["pending", "failed"]);
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(String(warnSpy.mock.calls[0]?.[0] ?? "")).toContain("AUTH_FAILURE");
+      expect(store.get("a1")?.summary).toEqual({
+        status: "ready",
+        text: "Fallback after 403.",
+        model: "codex/gpt-5.1-codex-mini",
+      });
+      expect(publish.mock.calls.map((c) => c[1].summary.status)).toEqual(["pending", "ready"]);
     } finally {
-      errorSpy.mockRestore();
+      warnSpy.mockRestore();
     }
   });
 

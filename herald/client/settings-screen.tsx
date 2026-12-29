@@ -11,19 +11,21 @@
  * Async function expressions only; see `client/herald.tsx`.
  */
 import { type PluginSurfaceProps, usePaseo, useRpc, useSettings } from "@getpaseo/plugin/client";
-import { useToast } from "@getpaseo/plugin/client/react-native";
+import { useToast, Icon } from "@getpaseo/plugin/client/react-native";
 import {
   SettingsAction,
   SettingsGroup,
+  SettingsRow,
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ScrollView, Text, View } from "react-native";
+import { Pressable, ScrollView, Text, View } from "react-native";
 
 import {
   ANNOUNCE_KEYS,
+  MAX_SUMMARIZER_FALLBACKS,
   listSpeechVoices,
   readConfig,
   writeConfig,
@@ -39,7 +41,15 @@ import {
   type SpeechSettings,
 } from "../shared/settings";
 import { getAnnouncer, mirrorSettings } from "./announcer";
-import { ConfigSaveTracker, SUMMARY_MODEL_REPAIR_HINT, needsSummaryModelRepair } from "./config-state";
+import {
+  ConfigSaveTracker,
+  SUMMARY_MODEL_REPAIR_HINT,
+  addFallbackProvider,
+  availableFallbackOptions,
+  moveFallbackProvider,
+  needsSummaryModelRepair,
+  removeFallbackProvider,
+} from "./config-state";
 import {
   kokoroSourceLabel,
   kokoroVoiceHint,
@@ -239,6 +249,11 @@ export function HeraldSettingsScreen(props: PluginSurfaceProps) {
     return [{ label: current, value: current, detail: "typed in" }, ...models];
   }, [models, config]);
 
+  const fallbackProviders = config?.summarizer.fallbackProviders ?? [];
+  const fallbackOptions = useMemo((): PickerOption[] => {
+    return availableFallbackOptions(config?.summarizer.provider ?? "", fallbackProviders, models);
+  }, [config?.summarizer.provider, fallbackProviders, models]);
+
   const needsModelRepair = needsSummaryModelRepair(config);
   const configEditsDisabled = config === null || needsModelRepair;
 
@@ -249,6 +264,13 @@ export function HeraldSettingsScreen(props: PluginSurfaceProps) {
       note: { color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 },
       warning: { color: theme.colors.statusWarning, fontSize: 13 },
       error: { color: theme.colors.statusDanger, fontSize: 13 },
+      fallbackActions: { flexDirection: "row" as const, alignItems: "center" as const, gap: 4 },
+      iconButton: {
+        padding: 6,
+        borderRadius: 6,
+        backgroundColor: theme.colors.surface1,
+      },
+      iconButtonDisabled: { opacity: 0.35 },
     }),
     [theme, layout.compact],
   );
@@ -420,6 +442,78 @@ export function HeraldSettingsScreen(props: PluginSurfaceProps) {
             compact={layout.compact}
           />
           {needsModelRepair ? <Text style={styles.warning}>{SUMMARY_MODEL_REPAIR_HINT}</Text> : null}
+          {fallbackProviders.map((entry, index) => {
+            const matched = models.find((option) => option.value === entry);
+            const canMoveUp = !configEditsDisabled && index > 0;
+            const canMoveDown = !configEditsDisabled && index < fallbackProviders.length - 1;
+            return (
+              <SettingsRow
+                key={entry}
+                label={`${index + 1}. ${matched?.label ?? entry}`}
+                hint={entry}
+              >
+                <View style={styles.fallbackActions}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Move ${entry} up`}
+                    disabled={!canMoveUp}
+                    onPress={() => {
+                      if (config === null) return;
+                      const next = moveFallbackProvider(fallbackProviders, index, -1);
+                      void saveConfig({ ...config, summarizer: { ...config.summarizer, fallbackProviders: next } });
+                    }}
+                    style={[styles.iconButton, !canMoveUp ? styles.iconButtonDisabled : null]}
+                  >
+                    <Icon name="ArrowUp" size={14} color={theme.colors.foreground} />
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Move ${entry} down`}
+                    disabled={!canMoveDown}
+                    onPress={() => {
+                      if (config === null) return;
+                      const next = moveFallbackProvider(fallbackProviders, index, 1);
+                      void saveConfig({ ...config, summarizer: { ...config.summarizer, fallbackProviders: next } });
+                    }}
+                    style={[styles.iconButton, !canMoveDown ? styles.iconButtonDisabled : null]}
+                  >
+                    <Icon name="ArrowDown" size={14} color={theme.colors.foreground} />
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Remove ${entry}`}
+                    disabled={configEditsDisabled}
+                    onPress={() => {
+                      if (config === null) return;
+                      const next = removeFallbackProvider(fallbackProviders, index);
+                      void saveConfig({ ...config, summarizer: { ...config.summarizer, fallbackProviders: next } });
+                    }}
+                    style={[styles.iconButton, configEditsDisabled ? styles.iconButtonDisabled : null]}
+                  >
+                    <Icon name="X" size={14} color={theme.colors.foreground} />
+                  </Pressable>
+                </View>
+              </SettingsRow>
+            );
+          })}
+          {fallbackProviders.length >= MAX_SUMMARIZER_FALLBACKS || fallbackOptions.length === 0 ? null : (
+            <OptionPicker
+              label="Add fallback model"
+              hint="Tried in order on auth/OAuth expiry, quota limits, timeouts, empty replies, or provider errors. Paseo's metadataGeneration.providers list is also appended automatically when configured."
+              title="Add fallback model"
+              searchPlaceholder="Search models or providers"
+              value=""
+              options={fallbackOptions}
+              disabled={configEditsDisabled}
+              onSelect={(value) => {
+                if (config === null || value === "") return;
+                const next = addFallbackProvider(config.summarizer.provider, fallbackProviders, value);
+                void saveConfig({ ...config, summarizer: { ...config.summarizer, fallbackProviders: next } });
+              }}
+              theme={theme}
+              compact={layout.compact}
+            />
+          )}
         </SettingsSection>
         <SettingsSection
           title="Prompt"

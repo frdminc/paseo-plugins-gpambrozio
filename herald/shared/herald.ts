@@ -223,6 +223,22 @@ export const ProviderModelSchema = z
     message: 'Expected "provider/model" format',
   });
 
+export const OpenAiCompatibleFallbackSchema = z.object({
+  baseUrl: z
+    .string()
+    .trim()
+    .url()
+    .refine((u) => /^https?:\/\//i.test(u), { message: "Expected http:// or https:// URL" }),
+  model: z
+    .string()
+    .trim()
+    .min(1)
+    .refine((value) => !CONTROL_CHAR_RE.test(value), { message: "Invalid model name" }),
+  apiKeyEnv: z.string().trim().min(1).optional(),
+  apiKey: z.string().optional(),
+});
+export type OpenAiCompatibleFallback = z.infer<typeof OpenAiCompatibleFallbackSchema>;
+
 /**
  * Ordered alternate `provider/model` pools tried when the primary hits quota or billing.
  * Empty by default so operators opt in to pools configured on their daemon.
@@ -232,8 +248,10 @@ export const DEFAULT_SUMMARIZER_FALLBACKS: readonly string[] = [];
 export const DEFAULT_SUMMARIZER = {
   /** `provider/model`, the format the Paseo SDK takes. */
   provider: "claude/claude-haiku-4-5",
-  /** Ordered alternate `provider/model` values after quota or billing failures on the primary. */
+  /** Ordered alternate `provider/model` values after provider-level failures on the primary. */
   fallbackProviders: [...DEFAULT_SUMMARIZER_FALLBACKS],
+  /** Optional direct OpenAI-compatible HTTP endpoint tried only after all Paseo pools fail. */
+  openaiCompatibleFallback: null as OpenAiCompatibleFallback | null,
   /** How long one summary may take before it is given up on and the fallback is used. */
   timeoutMs: 90_000,
   /** The template the helper's prompt is rendered from. */
@@ -287,6 +305,7 @@ export const SummarizerTimeoutSchema = z.number().int().min(10_000).max(600_000)
 
 const summarizerCommonShape = {
   fallbackProviders: FallbackProvidersSchema.default(() => [...DEFAULT_SUMMARIZER_FALLBACKS]),
+  openaiCompatibleFallback: OpenAiCompatibleFallbackSchema.nullable().default(null),
   timeoutMs: SummarizerTimeoutSchema.default(DEFAULT_SUMMARIZER.timeoutMs),
   /** Blank is not an error: `buildPrompt` reads it as "use the default". */
   prompt: z.string().default(DEFAULT_SUMMARY_PROMPT),
