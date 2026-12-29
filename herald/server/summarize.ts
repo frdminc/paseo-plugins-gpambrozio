@@ -851,17 +851,24 @@ async function summarizeWithOpenAiCompatible(
   if (token) headers.Authorization = `Bearer ${token}`;
 
   const fetchFn = deps.fetchImpl ?? fetch;
-  const response = await fetchFn(endpoint, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      model: fallback.model,
-      messages: [{ role: "user", content: buildPrompt(request, deps.prompt) }],
-      max_tokens: 150,
-      temperature: 0.2,
-    }),
-    signal: AbortSignal.timeout(Math.min(deps.timeoutMs, 30_000)),
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(deps.timeoutMs, 30_000));
+  let response: Response;
+  try {
+    response = await fetchFn(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: fallback.model,
+        messages: [{ role: "user", content: buildPrompt(request, deps.prompt) }],
+        max_tokens: 150,
+        temperature: 0.2,
+      }),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
   if (!response.ok) {
     const bodyText = sanitizeDiagnostic(await response.text().catch(() => ""), 160);
     throw new Error(`HTTP ${response.status}${bodyText ? `: ${bodyText}` : ""}`);
