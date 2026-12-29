@@ -14,6 +14,8 @@ import {
 import {
   HELPER_TITLE,
   buildPrompt,
+  classifySummarizerFailure,
+  isRetryableSummarizerFailure,
   isSummarizerQuotaFailure,
   parseSummaryText,
   renderPrompt,
@@ -22,6 +24,7 @@ import {
   summarize,
   type SummaryRequest,
 } from "./summarize";
+import { ProviderHealthTracker } from "./provider-health";
 
 const request: SummaryRequest = {
   agent: { id: "a1", workspaceId: "w1", workspaceTitle: "Shop", cwd: "/Users/me/repo", title: "Login fix" },
@@ -522,107 +525,75 @@ describe("summarize", () => {
     }
   });
 
-  it("does not retry on stringified terminal status/code even with quota prose or bare policy prose", async () => {
+  it("retries on OAuth/auth/401/403 errors, emits AUTH_FAILURE warning, and cools down the provider", async () => {
     for (const errText of [
-      '{"code":"invalid_api_key","message":"Could not read the rate limit policy"}',
+      "Failed to authenticate: OAuth session expired and could not be refreshed",
       '{"code":"invalid_api_key","message":"rate limit exceeded"}',
-      '{"status":403,"message":"rate limit exceeded"}',
-      '{"status":"403","message":"rate limit exceeded"}',
-      "Could not read the rate limit policy",
-      "Could not read the rate_limit_error policy",
+      '{"status":403,"message":"Insufficient permissions"}',
+      "403 Forbidden: Insufficient permissions for this API key",
     ]) {
-      const { paseo, create } = fakePaseo({
-        status: "error",
-        final: null,
-        error: errText,
-        lastMessage: null,
-      });
-      await expect(
-        summarize(request, {
-          paseo,
-          provider: "claude/claude-haiku-4-5",
-          fallbackProviders: ["codex/gpt-5.1-codex-mini"],
-          timeoutMs: 1000,
-        }),
-      ).rejects.toThrow();
-      expect(create).toHaveBeenCalledTimes(1);
-    }
-  });
-
-  it("does not retry on near-match values, escaped terminal status, unmatched prefix quotes, or scan-cap overflow", async () => {
-    for (const errText of [
-      '{"status":"429.5","message":"Request failed"}',
-      '{"status":429.5,"message":"Request failed"}',
-      '{"code":"rate_limit_error-policy","message":"Request failed"}',
-      '{"my_status":429,"message":"Request failed"}',
-      "status=429.5",
-      "HTTP 429.5",
-      "code=rate_limit_error-policy",
-      "rate_limit_error-policy",
-      '{"status":"\\u0034\\u0030\\u0033","message":"rate limit exceeded"}',
-      "Provider's response: {\"status\":403,\"message\":\"rate limit exceeded\"}",
-      '{"message":"Request failed","metadata":{"status":429}}',
-      '{"message":"{\\"message\\":\\"Request failed\\",\\"metadata\\":{\\"status\\":429}}"}',
-      '{"error":"invalid_api_key","message":"rate limit exceeded"}',
-      '{"message":"Rate limit exceeded","response":{"http_status":403}}',
-      '{"message":"Rate limit exceeded","response":{"error":{"http_status":403}}}',
-      '{"message":"Rate limit exceeded","response":{"httpStatus":403}}',
-      '{"message":"Rate limit exceeded","response":{"error":{"httpStatus":403}}}',
-      '{"message":"Request failed","metadata":{"status":429},}',
-      "{metadata {status 429}}",
-      "{status: 429}",
-      "Unknown template variable {rate-limit-exceeded}",
-      "HTTP{x}429",
-      'HTTP{"a":1}429',
-      'HTTP 403{"message":"rate limit exceeded"}',
-      '{"message":"rate limit exceeded"}HTTP 403',
-      'invalid_api_key{"status":429}',
-      '{"status":429}invalid_api_key',
-      'prefix {"status":429} invalid_api_key',
-      '{"status":429,"message":"API\\nerror - invalid_api_key"}',
-      '{"status":429,"message":"API error - invalid_api_key\\nSee account settings for details."}',
-      '{"status":429,"message":"Details:\\ninvalid_api_key (check account settings)"}',
-      `Rate limit exceeded ${"x".repeat(8200)}`,
-      '{}{}{}{}{"status":429}',
-      '{"status":429}{}{}{}{}',
-    ]) {
-      const { paseo, create } = fakePaseo({
-        status: "error",
-        final: null,
-        error: errText,
-        lastMessage: null,
-      });
-      await expect(
-        summarize(request, {
-          paseo,
-          provider: "claude/claude-haiku-4-5",
-          fallbackProviders: ["codex/gpt-5.1-codex-mini"],
-          timeoutMs: 1000,
-        }),
-      ).rejects.toThrow();
-      expect(create, errText).toHaveBeenCalledTimes(1);
-    }
-  });
-
-  it("retries when terminal-looking values are inexact, JSON code is escaped, or prefix has unmatched quote", async () => {
-    for (const errText of [
-      '{"status":"403.1","message":"Rate limit exceeded"}',
-      '{"my_status":403,"message":"Rate limit exceeded"}',
-      "status 403.1; Rate limit exceeded",
-      '{"code":"\\u0072ate_limit_error"}',
-      "Provider's response: {\"status\":429,\"message\":\"try again\"}",
-      '{"status":429,"message":"Too many requests","metadata":{"status":403}}',
-      "Rate limit exceeded for {user_id}",
-      "Rate limit exceeded for {forbidden}",
-      "Rate limit exceeded for {invalid_api_key}",
-      "billing_hard_limit_reached",
-      '{"code":"billing_hard_limit_reached"}',
-      '{"status":429}',
-      '{"status":"429"}',
-      "429 Too Many Requests: 403 requests/min exceeded",
-    ]) {
+      const health = new ProviderHealthTracker({ now: () => 10_000 });
       const finishes = [
         { status: "error" as const, final: null, error: errText, lastMessage: null },
+        { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"Auth fallback worked."}' },
+      ];
+      let call = 0;
+      const create = vi.fn(async (_options: { config: { provider: string } }) => {
+        const finish = finishes[call] ?? finishes[finishes.length - 1]!;
+        call += 1;
+        return {
+          id: `h${call}`,
+          waitForFinish: vi.fn(async () => finish),
+          archive: vi.fn(async () => ({ archivedAt: "now" })),
+          respondToPermission: vi.fn(async () => {}),
+        };
+      });
+      const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+      const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        expect(classifySummarizerFailure(new Error(errText))).toBe("auth");
+        expect(isRetryableSummarizerFailure(new Error(errText))).toBe(true);
+        const summary = await summarize(request, {
+          paseo,
+          provider: "claude/claude-haiku-4-5",
+          fallbackProviders: ["codex/gpt-6-luna"],
+          health,
+          timeoutMs: 1000,
+        });
+        expect(summary).toEqual({ text: "Auth fallback worked.", model: "codex/gpt-6-luna" });
+        expect(create).toHaveBeenCalledTimes(2);
+        expect(String(warned.mock.calls[0]?.[0] ?? "")).toContain("AUTH_FAILURE");
+        // Second summary immediately prefers healthy fallback because `claude` is cooled down.
+        await summarize(request, {
+          paseo,
+          provider: "claude/claude-haiku-4-5",
+          fallbackProviders: ["codex/gpt-6-luna"],
+          health,
+          timeoutMs: 1000,
+        });
+        expect(create.mock.calls[2]?.[0]?.config.provider).toBe("codex/gpt-6-luna");
+      } finally {
+        warned.mockRestore();
+      }
+    }
+  });
+
+  it("retries on timeout, empty reply, unavailable, and runtime errors", async () => {
+    const cases: Array<{ finish: unknown; expectedKind: string }> = [
+      { finish: { status: "timeout", final: null, error: null, lastMessage: null }, expectedKind: "timeout" },
+      { finish: { status: "idle", final: null, error: null, lastMessage: "   " }, expectedKind: "empty" },
+      {
+        finish: { status: "error", final: null, error: "Provider is unavailable", lastMessage: null },
+        expectedKind: "unavailable",
+      },
+      {
+        finish: { status: "error", final: null, error: "Unexpected socket hang up", lastMessage: null },
+        expectedKind: "error",
+      },
+    ];
+    for (const testCase of cases) {
+      const finishes = [
+        testCase.finish,
         { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"Recovered."}' },
       ];
       let call = 0;
@@ -642,33 +613,66 @@ describe("summarize", () => {
         const summary = await summarize(request, {
           paseo,
           provider: "claude/claude-haiku-4-5",
-          fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+          fallbackProviders: ["codex/gpt-6-luna"],
           timeoutMs: 1000,
         });
-        expect(summary).toEqual({ text: "Recovered.", model: "codex/gpt-5.1-codex-mini" });
+        expect(summary).toEqual({ text: "Recovered.", model: "codex/gpt-6-luna" });
         expect(create).toHaveBeenCalledTimes(2);
+        expect(String(warned.mock.calls[0]?.[0] ?? "")).toContain(`(${testCase.expectedKind}:`);
       } finally {
         warned.mockRestore();
       }
     }
   });
 
-  it("does not retry on 403 insufficient permissions errors", async () => {
-    const { paseo, create } = fakePaseo({
-      status: "error",
-      final: null,
-      error: "403 Forbidden: Insufficient permissions for this API key",
-      lastMessage: null,
+  it("appends Paseo metadataGeneration.providers entries after explicit fallbacks", async () => {
+    const finishes = [
+      { status: "error" as const, final: null, error: "OAuth session expired", lastMessage: null },
+      { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"From metadata config."}' },
+    ];
+    let call = 0;
+    const create = vi.fn(async (_options: { config: { provider: string } }) => {
+      const finish = finishes[call] ?? finishes[finishes.length - 1]!;
+      call += 1;
+      return {
+        id: `h${call}`,
+        waitForFinish: vi.fn(async () => finish),
+        archive: vi.fn(async () => ({ archivedAt: "now" })),
+        respondToPermission: vi.fn(async () => {}),
+      };
     });
-    await expect(
-      summarize(request, {
+    const paseo = {
+      workspaces: { ref: () => ({ agents: { create } }) },
+      config: {
+        get: vi.fn(async () => ({
+          requestId: "r1",
+          config: {
+            metadataGeneration: {
+              providers: [{ provider: "antigravity", model: "gemini-4-carbon" }],
+            },
+          },
+        })),
+      },
+    } as unknown as PaseoApi;
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const summary = await summarize(request, {
         paseo,
         provider: "claude/claude-haiku-4-5",
-        fallbackProviders: ["codex/gpt-5.1-codex-mini"],
+        fallbackProviders: [],
         timeoutMs: 1000,
-      }),
-    ).rejects.toThrow("Insufficient permissions");
-    expect(create).toHaveBeenCalledTimes(1);
+      });
+      expect(summary).toEqual({
+        text: "From metadata config.",
+        model: "antigravity/gemini-4-carbon",
+      });
+      expect(create.mock.calls.map((c) => c[0].config.provider)).toEqual([
+        "claude/claude-haiku-4-5",
+        "antigravity/gemini-4-carbon",
+      ]);
+    } finally {
+      warned.mockRestore();
+    }
   });
 
   it("does not retry when respondToPermission rejects even with a 429 message", async () => {
@@ -755,22 +759,36 @@ describe("summarize", () => {
     expect(create).toHaveBeenCalledTimes(2);
   });
 
-  it("does not try configured fallbacks on non-quota failures", async () => {
-    const { paseo, create } = fakePaseo({
-      status: "timeout",
-      final: null,
-      error: null,
-      lastMessage: null,
+  it("retries configured fallbacks when the primary times out", async () => {
+    const finishes = [
+      { status: "timeout" as const, final: null, error: null, lastMessage: null },
+      { status: "idle" as const, final: null, error: null, lastMessage: '{"speech":"Fallback after timeout."}' },
+    ];
+    let call = 0;
+    const create = vi.fn(async (_options: { config: { provider: string } }) => {
+      const finish = finishes[call] ?? finishes[finishes.length - 1]!;
+      call += 1;
+      return {
+        id: `h${call}`,
+        waitForFinish: vi.fn(async () => finish),
+        archive: vi.fn(async () => ({ archivedAt: "now" })),
+        respondToPermission: vi.fn(async () => {}),
+      };
     });
-    await expect(
-      summarize(request, {
+    const paseo = { workspaces: { ref: () => ({ agents: { create } }) } } as unknown as PaseoApi;
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const summary = await summarize(request, {
         paseo,
         provider: "claude/claude-haiku-4-5",
         fallbackProviders: ["codex/gpt-5.1-codex-mini"],
         timeoutMs: 1000,
-      }),
-    ).rejects.toThrow("status timeout");
-    expect(create).toHaveBeenCalledTimes(1);
+      });
+      expect(summary).toEqual({ text: "Fallback after timeout.", model: "codex/gpt-5.1-codex-mini" });
+      expect(create).toHaveBeenCalledTimes(2);
+    } finally {
+      warned.mockRestore();
+    }
   });
 
   it("walks multiple configured fallbacks after quota and billing failures", async () => {

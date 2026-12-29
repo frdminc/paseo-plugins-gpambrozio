@@ -1,7 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { DEFAULT_CONFIG, type HeraldConfig } from "../shared/herald";
-import { ConfigSaveTracker, SUMMARY_MODEL_REPAIR_HINT, needsSummaryModelRepair } from "./config-state";
+import {
+  ConfigSaveTracker,
+  SUMMARY_MODEL_REPAIR_HINT,
+  addFallbackProvider,
+  availableFallbackOptions,
+  moveFallbackProvider,
+  needsSummaryModelRepair,
+  removeFallbackProvider,
+} from "./config-state";
 
 function makeConfig(provider: string, finished = true): HeraldConfig {
   return {
@@ -10,6 +18,33 @@ function makeConfig(provider: string, finished = true): HeraldConfig {
     announce: { ...DEFAULT_CONFIG.announce, finished },
   };
 }
+
+describe("fallback provider list helpers", () => {
+  it("adds, deduplicates, caps, reorders, and removes fallback models", () => {
+    expect(addFallbackProvider("codex/gpt-6-luna", [], "codex/gpt-6-luna")).toEqual([]);
+    expect(addFallbackProvider("codex/gpt-6-luna", [], "antigravity/gemini-4-carbon")).toEqual([
+      "antigravity/gemini-4-carbon",
+    ]);
+    expect(
+      addFallbackProvider("codex/gpt-6-luna", ["antigravity/gemini-4-carbon"], "antigravity/gemini-4-carbon"),
+    ).toEqual(["antigravity/gemini-4-carbon"]);
+    expect(addFallbackProvider("codex/gpt-6-luna", [], "invalid")).toEqual([]);
+
+    const reordered = moveFallbackProvider(["a/1", "b/2", "c/3"], 2, -1);
+    expect(reordered).toEqual(["a/1", "c/3", "b/2"]);
+    expect(moveFallbackProvider(reordered, 0, -1)).toEqual(reordered);
+    expect(removeFallbackProvider(reordered, 1)).toEqual(["a/1", "b/2"]);
+
+    expect(
+      availableFallbackOptions("a/1", ["b/2"], [
+        { value: "a/1" },
+        { value: "b/2" },
+        { value: "c/3" },
+        { value: "" },
+      ]),
+    ).toEqual([{ value: "c/3" }]);
+  });
+});
 
 describe("needsSummaryModelRepair", () => {
   it("flags empty and malformed primaries while accepting valid selections and null", () => {

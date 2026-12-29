@@ -7,6 +7,24 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Every version
 as `@gpambrozio/paseo-herald` and tagged here, so a version is something to install and a line to
 read before you move.
 
+## [0.9.2] — 2026-12-29
+
+### Changed
+
+- **Summary helpers now fail over across all provider-level failures with Paseo-aware health checks.**
+  Herald now retries the next configured pool on OAuth/auth failures (401/403), quota or billing
+  errors, timeouts, empty replies, unavailable providers, and runtime errors; only request-local
+  errors (invalid primary format, missing workspace, or tool-use refusals) stay terminal. Auth
+  failures are tagged `AUTH_FAILURE` in logs for external alerting.
+- **Built-in Paseo pre-flight checks, `metadataGeneration.providers` inheritance, and failure cooldowns.**
+  Before spawning helpers, Herald checks `paseo.providers.listAvailable()` and
+  `paseo.providers.listUsage()` (30s cache, fail-open) to skip unavailable providers and demote
+  expired or exhausted pools, appends Paseo's `metadataGeneration.providers` entries after explicit
+  fallbacks, and applies short in-memory cooldowns (5m per provider for auth/quota/unavailable, 2m
+  per model for timeout/empty/error; cleared on success or saving config).
+- **Added fallback model ordering controls in Settings › Plugins › Herald › Summaries.**
+  Operators can add, reorder, and remove `summarizer.fallbackProviders` directly in the UI.
+
 ## [0.9.1] — 2026-12-26
 
 ### Changed

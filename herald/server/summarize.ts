@@ -23,6 +23,12 @@ import {
 } from "../shared/herald";
 import { stripRefLines } from "../shared/ref-lines";
 import { HELPER_LABELS, deleteAgent } from "./cleanup";
+import {
+  mergeCandidateChains,
+  readPaseoFallbackProviders,
+  type ProviderHealthTracker,
+  type SummarizerFailureKind,
+} from "./provider-health";
 import { displayName, firstWords, plainText } from "./timeline";
 
 export const HELPER_TITLE = "Herald summary";
@@ -45,8 +51,14 @@ export interface SummarizerDeps {
   paseo: PaseoApi;
   /** `provider/model`, as the SDK takes it. */
   provider: string;
-  /** Tried in order after quota or billing failures on `provider`. */
+  /** Tried in order after provider-level failures on `provider`. */
   fallbackProviders?: readonly string[];
+  /** Shared health tracker for cooldowns and Paseo pre-flight checks. */
+  health?: ProviderHealthTracker;
+  /** Append Paseo's `metadataGeneration.providers` entries after explicit fallbacks. Defaults to true. */
+  includePaseoMetadataProviders?: boolean;
+  /** Optional observer invoked whenever a candidate fails (for alerting/metrics). */
+  onProviderFailure?: (info: { provider: string; kind: SummarizerFailureKind; detail: string }) => void;
   timeoutMs: number;
   /** The user's prompt template. Blank or absent means the default one. */
   prompt?: string;
@@ -630,18 +642,22 @@ function extractStructuredMessages(record: Record<string, unknown>): string[] {
   return messages;
 }
 
-/**
- * True only when the helper failed for explicit pool exhaustion, billing, or
- * rate limiting. Authentication, authorization, and tool-permission failures
- * are always terminal (never retried on another pool). Fails closed when the
- * cause chain, message length, embedded JSON count, or per-node text scans
- * exceed their bounds.
- */
-export function isSummarizerQuotaFailure(error: unknown): boolean {
+const TIMEOUT_FAILURE_RE = /\btimed?\s*out\b|\bstatus timeout\b|\bdeadline exceeded\b/i;
+const EMPTY_FAILURE_RE = /\breturned nothing\b/i;
+const UNAVAILABLE_FAILURE_RE =
+  /\bprovider\s+(?:is\s+)?unavailable\b|\bnot available\b|\bnot enabled\b|\bspawn\b.*\bENOENT\b|\bECONNREFUSED\b/i;
+
+function inspectErrorNodes(error: unknown): {
+  nodes: unknown[];
+  truncated: boolean;
+  inspected: Array<{
+    node: unknown;
+    structured: unknown[];
+    textsToMatch: string[];
+  }>;
+} | null {
   const { nodes, truncated } = collectErrorChain(error);
-  // Fail closed when the cause chain extends beyond MAX_ERROR_CAUSE_DEPTH so a
-  // deeper terminal auth/permission error can never be masked by a quota wrapper.
-  if (truncated) return false;
+  if (truncated) return null;
   const inspected: Array<{
     node: unknown;
     structured: unknown[];
@@ -658,13 +674,13 @@ export function isSummarizerQuotaFailure(error: unknown): boolean {
     let parsedCount = 0;
     let scannedCount = 0;
     while (pendingTexts.length > 0) {
-      if (scannedCount >= MAX_TEXT_SCANS_PER_NODE) return false;
+      if (scannedCount >= MAX_TEXT_SCANS_PER_NODE) return null;
       const text = pendingTexts.shift();
       if (text === undefined) break;
       scannedCount += 1;
-      if (text.length > MAX_CLASSIFY_MESSAGE_CHARS) return false;
+      if (text.length > MAX_CLASSIFY_MESSAGE_CHARS) return null;
       const extracted = extractEmbeddedJsonObjects(text, MAX_EMBEDDED_JSON_OBJECTS - parsedCount);
-      if (extracted.truncated) return false;
+      if (extracted.truncated) return null;
       parsedCount += extracted.objects.length;
       textsToMatch.push(extracted.remainingText);
       for (const obj of extracted.objects) {
@@ -674,8 +690,60 @@ export function isSummarizerQuotaFailure(error: unknown): boolean {
     }
     inspected.push({ node, structured, textsToMatch });
   }
-  // Pass 1: terminal errors anywhere in the cause chain or embedded JSON always win.
-  for (const entry of inspected) {
+  return { nodes, truncated, inspected };
+}
+
+/**
+ * Classifies a summarizer failure so Herald can fail over on every
+ * provider-level error (OAuth/auth, quota/billing, timeout, empty reply,
+ * unavailable provider, or runtime error) while keeping request-local errors
+ * (`TerminalSummarizerError`) terminal.
+ */
+export function classifySummarizerFailure(error: unknown): SummarizerFailureKind {
+  const { nodes } = collectErrorChain(error);
+  if (nodes.some((node) => node instanceof TerminalSummarizerError)) return "terminal";
+
+  const parsed = inspectErrorNodes(error);
+  if (parsed !== null) {
+    for (const entry of parsed.inspected) {
+      for (const item of entry.structured) {
+        if (extractStatuses(item).some((status) => status === 401 || status === 403)) return "auth";
+        if (extractCodes(item).some((code) => TERMINAL_ERROR_CODES.has(code))) return "auth";
+      }
+      if (entry.textsToMatch.some((text) => AUTH_OR_PERMISSION_RE.test(text))) return "auth";
+    }
+    for (const entry of parsed.inspected) {
+      for (const item of entry.structured) {
+        if (extractStatuses(item).some((status) => status === 429 || status === 402)) return "quota";
+        if (extractCodes(item).some((code) => QUOTA_ERROR_CODES.has(code))) return "quota";
+      }
+      if (entry.textsToMatch.some((text) => QUOTA_FAILURE_RE.test(text))) return "quota";
+    }
+  }
+
+  const message = nodes.map(extractMessage).join(" ");
+  if (AUTH_OR_PERMISSION_RE.test(message)) return "auth";
+  if (TIMEOUT_FAILURE_RE.test(message)) return "timeout";
+  if (EMPTY_FAILURE_RE.test(message)) return "empty";
+  if (UNAVAILABLE_FAILURE_RE.test(message)) return "unavailable";
+  return "error";
+}
+
+export function isRetryableSummarizerFailure(error: unknown): boolean {
+  return classifySummarizerFailure(error) !== "terminal";
+}
+
+/**
+ * True only when the helper failed for explicit pool exhaustion, billing, or
+ * rate limiting. Authentication, authorization, and tool-permission failures
+ * return `false`. Fails closed when the cause chain, message length, embedded
+ * JSON count, or per-node text scans exceed their bounds.
+ */
+export function isSummarizerQuotaFailure(error: unknown): boolean {
+  const parsed = inspectErrorNodes(error);
+  if (parsed === null) return false;
+  // Pass 1: auth/permission/terminal errors anywhere in the cause chain or embedded JSON win.
+  for (const entry of parsed.inspected) {
     if (entry.node instanceof TerminalSummarizerError) return false;
     for (const item of entry.structured) {
       if (extractStatuses(item).some((status) => status === 401 || status === 403)) return false;
@@ -684,7 +752,7 @@ export function isSummarizerQuotaFailure(error: unknown): boolean {
     if (entry.textsToMatch.some((text) => AUTH_OR_PERMISSION_RE.test(text))) return false;
   }
   // Pass 2: explicit quota/billing/rate-limit status, code, or exhaustion phrase.
-  for (const entry of inspected) {
+  for (const entry of parsed.inspected) {
     for (const item of entry.structured) {
       if (extractStatuses(item).some((status) => status === 429 || status === 402)) return true;
       if (extractCodes(item).some((code) => QUOTA_ERROR_CODES.has(code))) return true;
@@ -764,22 +832,54 @@ async function summarizeWithProvider(
 }
 
 export async function summarize(request: SummaryRequest, deps: SummarizerDeps): Promise<Summary> {
-  const chain = summarizerProviderChain(deps.provider, deps.fallbackProviders ?? DEFAULT_SUMMARIZER_FALLBACKS);
+  const baseChain = summarizerProviderChain(deps.provider, deps.fallbackProviders ?? DEFAULT_SUMMARIZER_FALLBACKS);
+  const paseoTail =
+    deps.includePaseoMetadataProviders === false ? [] : await readPaseoFallbackProviders(deps.paseo);
+  const fullChain = mergeCandidateChains(baseChain, paseoTail);
+
+  let orderedChain = fullChain;
+  if (deps.health !== undefined) {
+    const snapshot = await deps.health.inspectProviderHealth(deps.paseo);
+    const ordered = deps.health.orderCandidates(fullChain, snapshot);
+    orderedChain = ordered.ordered;
+    for (const skip of ordered.skipped) {
+      if (deps.health.shouldLogPreflight(skip.provider, skip.reason)) {
+        console.warn(
+          `[herald] skipping ${sanitizeDiagnostic(skip.provider, 80)} (${sanitizeDiagnostic(skip.reason, 120)})`,
+        );
+      }
+    }
+  }
+
   let lastError: unknown;
-  for (let index = 0; index < chain.length; index++) {
-    const provider = chain[index];
+  for (let index = 0; index < orderedChain.length; index++) {
+    const provider = orderedChain[index];
     if (provider === undefined) break;
     try {
-      return await summarizeWithProvider(request, deps, provider);
+      const summary = await summarizeWithProvider(request, deps, provider);
+      deps.health?.recordSuccess(provider);
+      return summary;
     } catch (error) {
       lastError = error;
-      const nextProvider = chain[index + 1];
-      if (nextProvider === undefined || !isSummarizerQuotaFailure(error)) {
+      const kind = classifySummarizerFailure(error);
+      const detail = sanitizeDiagnostic(error instanceof Error ? error.message : String(error), 120);
+      if (kind === "terminal") {
         throw error;
       }
-      const detail = sanitizeDiagnostic(error instanceof Error ? error.message : String(error), 120);
+      deps.health?.recordFailure(provider, kind, detail);
+      deps.onProviderFailure?.({ provider, kind, detail });
+      const nextProvider = orderedChain[index + 1];
+      const authTag = kind === "auth" ? "AUTH_FAILURE " : "";
+      if (nextProvider === undefined) {
+        if (kind === "auth") {
+          console.error(
+            `[herald] ${authTag}summary on ${sanitizeDiagnostic(provider, 80)} failed (${kind}: ${detail}); no fallback candidates left`,
+          );
+        }
+        break;
+      }
       console.warn(
-        `[herald] summary on ${sanitizeDiagnostic(provider, 80)} hit quota or billing (${detail}); trying ${sanitizeDiagnostic(nextProvider, 80)}`,
+        `[herald] ${authTag}summary on ${sanitizeDiagnostic(provider, 80)} failed (${kind}: ${detail}); trying ${sanitizeDiagnostic(nextProvider, 80)}`,
       );
     }
   }

@@ -36,6 +36,7 @@ import type { AttentionStore } from "./store";
 import { readEndedTurn } from "./turn";
 import { stripRefLines } from "../shared/ref-lines";
 import { HELPER_TITLE, type Summary, type SummaryRequest, type SummarizerDeps } from "./summarize";
+import type { ProviderHealthTracker } from "./provider-health";
 import { createWorkspaceTitleLookup, type WorkspaceTitleLookup } from "./workspaces";
 import {
   describePermission,
@@ -59,6 +60,8 @@ export interface HookDeps {
   /** What was said in the turn that ended; the event carries none of it. */
   readTurn?: (paseo: PaseoApi, agentId: string, turnId: string | null) => Promise<AgentTimelineItem[]>;
   now?: () => Date;
+  /** Shared health tracker for pre-flight checks and cooldowns. */
+  health?: ProviderHealthTracker;
   /** How many helpers may be writing at once; more agents than this wait their turn. */
   maxConcurrent?: number;
   /**
@@ -311,6 +314,7 @@ export function registerHooks(server: PluginLifecycleRegistration, deps: HookDep
             paseo,
             provider: config.summarizer.provider,
             fallbackProviders: config.summarizer.fallbackProviders,
+            ...(deps.health === undefined ? {} : { health: deps.health }),
             timeoutMs: config.summarizer.timeoutMs,
             prompt: config.summarizer.prompt,
             deleteHelper: config.cleanup.deleteHelpers,
