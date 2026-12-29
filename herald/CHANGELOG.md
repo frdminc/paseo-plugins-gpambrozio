@@ -24,6 +24,10 @@ read before you move.
   per model for timeout/empty/error; cleared on success or saving config).
 - **Added fallback model ordering controls in Settings › Plugins › Herald › Summaries.**
   Operators can add, reorder, and remove `summarizer.fallbackProviders` directly in the UI.
+- **Added optional direct OpenAI-compatible HTTP last-resort fallback (`summarizer.openaiCompatibleFallback`).**
+  When configured (for example pointing at a local LiteLLM `/v1/chat/completions` proxy), Herald
+  calls it directly with only the summary prompt after every Paseo agent pool fails, avoiding CLI
+  prompt/tool overhead.
 
 ## [0.9.1] — 2026-12-26
 

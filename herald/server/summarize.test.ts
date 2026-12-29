@@ -1063,4 +1063,83 @@ describe("summarize", () => {
     ).rejects.toThrow("no workspace");
     expect(create).not.toHaveBeenCalled();
   });
+
+  it("never calls openaiCompatibleFallback when a Paseo pool succeeds or on TerminalSummarizerError", async () => {
+    const fetchImpl = vi.fn(async () => new Response("{}", { status: 200 }));
+    const { paseo } = fakePaseo({
+      status: "idle",
+      final: null,
+      error: null,
+      lastMessage: '{"speech":"Primary worked."}',
+    });
+    const ok = await summarize(request, {
+      paseo,
+      provider: "codex/gpt-6-luna",
+      openaiCompatibleFallback: { baseUrl: "http://127.0.0.1:4000", model: "gemini-free-lite" },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      timeoutMs: 1000,
+    });
+    expect(ok).toEqual({ text: "Primary worked.", model: "codex/gpt-6-luna" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    await expect(
+      summarize(
+        { ...request, agent: { ...request.agent, workspaceId: null } },
+        {
+          paseo,
+          provider: "codex/gpt-6-luna",
+          openaiCompatibleFallback: { baseUrl: "http://127.0.0.1:4000", model: "gemini-free-lite" },
+          fetchImpl: fetchImpl as unknown as typeof fetch,
+          timeoutMs: 1000,
+        },
+      ),
+    ).rejects.toThrow("no workspace");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("calls openaiCompatibleFallback as last resort when all Paseo pools fail and resolves apiKeyEnv", async () => {
+    const envName = "HERALD_TEST_COMPAT_KEY";
+    process.env[envName] = "test-loopback-key";
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      expect(url).toBe("http://127.0.0.1:4000/v1/chat/completions");
+      const headers = init?.headers as Record<string, string>;
+      expect(headers.Authorization).toBe("Bearer test-loopback-key");
+      const body = JSON.parse(String(init?.body)) as { model: string };
+      expect(body.model).toBe("gemini-free-lite");
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: '{"speech":"HTTP fallback worked."}' } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    const { paseo, create } = fakePaseo({
+      status: "error",
+      final: null,
+      error: "OAuth session expired",
+      lastMessage: null,
+    });
+    try {
+      const summary = await summarize(request, {
+        paseo,
+        provider: "claude/claude-haiku-4-5",
+        fallbackProviders: [],
+        openaiCompatibleFallback: {
+          baseUrl: "http://127.0.0.1:4000",
+          model: "gemini-free-lite",
+          apiKeyEnv: envName,
+        },
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        timeoutMs: 1000,
+      });
+      expect(summary).toEqual({
+        text: "HTTP fallback worked.",
+        model: "openai-compat/gemini-free-lite",
+      });
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    } finally {
+      delete process.env[envName];
+      warned.mockRestore();
+    }
+  });
 });
