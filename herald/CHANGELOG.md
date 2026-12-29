@@ -7,6 +7,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Every version
 as `@gpambrozio/paseo-herald` and tagged here, so a version is something to install and a line to
 read before you move.
 
+## [0.9.3] — 2026-12-29
+
+### Fixed
+
+- **Treat deleted parent agent errors as terminal during summary helper creation.** Errors matching
+  `Caller agent ... not found` or `Unknown agent` now stop immediately instead of retrying every
+  fallback pool, calling `openaiCompatibleFallback`, or cooling down healthy providers.
+
 ## [0.9.2] — 2026-12-29
 
 ### Changed
