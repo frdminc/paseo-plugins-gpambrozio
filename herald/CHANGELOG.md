@@ -7,6 +7,30 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Every version
 as `@gpambrozio/paseo-herald` and tagged here, so a version is something to install and a line to
 read before you move.
 
+## [0.11.0] — 2026-12-30
+
+### Added
+
+- **Summary helpers fail over to other providers when the primary fails.** When the configured
+  summarizer fails because of an expired login or 401/403, quota or billing limits, a timeout, an
+  empty reply, or an unavailable provider, Herald tries each `provider/model` in
+  `summarizer.fallbackProviders`, then the providers Paseo lists under `metadataGeneration.providers`.
+  Before starting a helper it checks which providers are available and skips ones that recently
+  failed for a few minutes. Request-local failures, such as an invalid primary model, a missing
+  workspace, a tool-use refusal, or a deleted caller agent, stop without trying other providers.
+  Settings › Plugins › Herald › Summaries can add, reorder and remove fallback providers. An optional
+  `summarizer.openaiCompatibleFallback` is tried only after every Paseo provider fails. The summary
+  card names the provider that actually wrote it. (#143)
+
+### Fixed
+
+- **A missing daemon speech engine is no longer asked to render every announcement.** With `kokoro`
+  (or `say` on a host that does not have it) selected but not installed on the daemon, every
+  announcement called `renderSpeech`, which failed and made the daemon log an error each time. The
+  announcer now checks whether the engine is installed and remembers when it is not, using the
+  browser voice until the speech settings change, *Test voice* is pressed, or the plugin reloads.
+  (#144)
+
 ## [0.10.0] — 2026-12-23
 
 ### Added
